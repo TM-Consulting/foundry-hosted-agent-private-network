@@ -2,7 +2,6 @@
 $ az network vnet subnet list -g rg-agent-aks-lab --vnet-name vnet-agent-aks --query '[].{name:name,prefix:addressPrefix,delegation:delegations[0].serviceName,nsg:networkSecurityGroup.id}' -o table
 Name           Prefix         Delegation
 -------------  -------------  --------------------------
-agent-subnet   172.16.0.0/24  Microsoft.App/environments
 pe-subnet      172.16.1.0/24
 aks-subnet     172.16.4.0/22
 agent-subnet2  172.16.2.0/24  Microsoft.App/environments
