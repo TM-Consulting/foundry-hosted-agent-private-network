@@ -1,12 +1,15 @@
 
-$ az role assignment list --all --query "[?contains(scope,'rg-agent-aks-lab')].{role:roleDefinitionName,principalType:principalType,principalId:principalId,scope:scope}" -o table
-Role                           PrincipalType     PrincipalId                           Scope
------------------------------  ----------------  ------------------------------------  -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-Contributor                    ServicePrincipal  <aks-identity>  /subscriptions/<subscription-id>/resourceGroups/MC_rg-agent-aks-lab_aks-agent-lab_swedencentral
-Network Contributor            ServicePrincipal  <aks-identity>  /subscriptions/<subscription-id>/resourcegroups/rg-agent-aks-lab/providers/Microsoft.Network/virtualNetworks/vnet-agent-aks
-Foundry User                   User              <your-object-id>  /subscriptions/<subscription-id>/resourcegroups/rg-agent-aks-lab/providers/Microsoft.CognitiveServices/accounts/foundryaksaj3so
-AcrPull                        ServicePrincipal  <project-identity>  /subscriptions/<subscription-id>/resourcegroups/rg-agent-aks-lab/providers/Microsoft.ContainerRegistry/registries/acragentaksaj3so
-AcrPull                        ServicePrincipal  <net-probe-identity>  /subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.ContainerRegistry/registries/acragentaksaj3so
-Storage Blob Data Contributor  ServicePrincipal  <files-agent-identity>  /subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.Storage/storageAccounts/stagentaksaj3so/blobServices/default/containers/agent-files
-AcrPull                        ServicePrincipal  <files-agent-identity>  /subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.ContainerRegistry/registries/acragentaksaj3so
-Storage Blob Data Contributor  User              <your-object-id>  /subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.Storage/storageAccounts/stagentaksaj3so
+$ az role assignment list --all --query "[?contains(scope,'rg-agent-aks-lab')].{role:roleDefinitionName,principalType:principalType,scope:scope}" -o table | sed -E 's#/subscriptions/[^ ]*/providers/##'
+Role                                                        PrincipalType     Scope
+----------------------------------------------------------  ----------------  -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+Contributor                                                 ServicePrincipal  /subscriptions/<subscription-id>/resourceGroups/MC_rg-agent-aks-lab_aks-agent-lab_swedencentral
+Network Contributor                                         ServicePrincipal  Microsoft.Network/virtualNetworks/vnet-agent-aks
+Storage Blob Data Contributor                               User              Microsoft.Storage/storageAccounts/stagentaksaj3so
+Azure Kubernetes Service RBAC Cluster Admin                 User              Microsoft.ContainerService/managedClusters/aks-agent-lab
+AcrPull                                                     ServicePrincipal  Microsoft.ContainerRegistry/registries/acragentaksaj3so
+Kubernetes Extension Contributor                            ServicePrincipal  Microsoft.ContainerService/managedClusters/aks-agent-lab
+Managed Identity Federated Identity Credential Contributor  ServicePrincipal  Microsoft.ManagedIdentity/userAssignedIdentities/id-foundry-workload
+Reader                                                      ServicePrincipal  Microsoft.ContainerService/managedClusters/aks-agent-lab
+Storage Blob Data Contributor                               ServicePrincipal  Microsoft.Storage/storageAccounts/stsnapaksaj3so
+AcrPull                                                     ServicePrincipal  Microsoft.ContainerRegistry/registries/acragentaksaj3so
+Storage Blob Data Contributor                               ServicePrincipal  Microsoft.Storage/storageAccounts/stagentaksaj3so/blobServices/default/containers/agent-files

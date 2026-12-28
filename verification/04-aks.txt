@@ -1,0 +1,22 @@
+
+$ az aks show -g rg-agent-aks-lab -n aks-agent-lab --query '{version:currentKubernetesVersion,oidc:oidcIssuerProfile.enabled,workloadIdentity:securityProfile.workloadIdentity.enabled,azureRbac:aadProfile.enableAzureRbac,plugin:networkProfile.networkPlugin,mode:networkProfile.networkPluginMode,policy:networkProfile.networkPolicy}' -o json
+{
+  "azureRbac": true,
+  "mode": "overlay",
+  "oidc": true,
+  "plugin": "azure",
+  "policy": "azure",
+  "version": "1.36.6",
+  "workloadIdentity": true
+}
+
+$ az aks nodepool list -g rg-agent-aks-lab --cluster-name aks-agent-lab --query '[].{name:name,mode:mode,size:vmSize,count:count,os:osSku,runtime:workloadRuntime,image:nodeImageVersion}' -o table
+Name     Mode    Size              Count    Os          Image                                 Runtime
+-------  ------  ----------------  -------  ----------  ------------------------------------  ---------------
+system   System  Standard_D4ds_v5  1        AzureLinux  AKSAzureLinux-V3gen2-202612.17.0
+sandbox  User    Standard_D8as_v5  1        AzureLinux  AKSAzureLinux-V3katagen2-202612.17.0  KataVmIsolation
+
+$ az rest -m get --url 'https://management.azure.com/subscriptions/<subscription-id>/resourcegroups/rg-agent-aks-lab/providers/Microsoft.ContainerService/managedClusters/aks-agent-lab/providers/Microsoft.KubernetesConfiguration/extensions?api-version=2023-05-01' --query 'value[].{name:name,type:properties.extensionType,state:properties.provisioningState}' -o table
+Name                                State
+----------------------------------  ---------
+foundry-hosted-agents-168625b8dc5a  Succeeded

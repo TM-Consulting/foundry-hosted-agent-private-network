@@ -1,95 +1,34 @@
 
-$ az rest -m get --url '/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.CognitiveServices/accounts/foundryaksaj3so?api-version=2025-04-01-preview' --query 'properties.{publicNetworkAccess:publicNetworkAccess,localAuthDisabled:disableLocalAuth,networkAcls:networkAcls,networkInjections:networkInjections}' -o json
+$ az rest -m get --url '/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.CognitiveServices/accounts/foundryk8saj3so?api-version=2026-11-15-preview' --query 'properties.{publicNetworkAccess:publicNetworkAccess,localAuthDisabled:disableLocalAuth,networkInjections:networkInjections,agentHosting:agentHostingConfigurations}' -o json
 {
+  "agentHosting": [
+    {
+      "clusterResourceId": "/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.ContainerService/managedClusters/aks-agent-lab",
+      "hostingManagementIdentityResourceId": "/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-foundry-hosting",
+      "hostingType": "ManagedCluster",
+      "name": "aks",
+      "storageAccountResourceId": "/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.Storage/storageAccounts/stsnapaksaj3so",
+      "workloadIdentityResourceId": "/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-foundry-workload"
+    }
+  ],
   "localAuthDisabled": true,
-  "networkAcls": {
-    "bypass": "AzureServices",
-    "defaultAction": "Deny",
-    "ipRules": [
-      {
-        "value": "<your-public-ip>"
-      }
-    ]
-  },
   "networkInjections": [
     {
       "scenario": "agent",
-      "subnetArmId": "/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.Network/virtualNetworks/vnet-agent-aks/subnets/agent-subnet",
+      "subnetArmId": "/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.Network/virtualNetworks/vnet-agent-aks/subnets/agent-subnet2",
       "useMicrosoftManagedNetwork": false
     }
   ],
   "publicNetworkAccess": "Enabled"
 }
 
-$ az rest -m get --url '/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.CognitiveServices/accounts/foundryaksaj3so/capabilityHosts?api-version=2025-04-01-preview' --query 'value[].{name:name,state:properties.provisioningState}' -o table
-Name                                State
-----------------------------------  ---------
-foundryaksaj3so@aml_aiagentservice  Succeeded
+$ az rest -m get --url '/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.CognitiveServices/accounts/foundryk8saj3so/projects/proj-aks/connections?api-version=2025-04-01-preview' --query 'value[].{name:name,category:properties.category,auth:properties.authType}' -o table
+Name            Category           Auth
+--------------  -----------------  ---------------
+appinsights     AppInsights        ApiKey
+acr-connection  ContainerRegistry  ManagedIdentity
 
-$ az rest -m get --url '/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.CognitiveServices/accounts/foundryaksaj3so/projects/proj-aks/capabilityHosts?api-version=2025-04-01-preview' --query 'value[].{name:name,state:properties.provisioningState,kind:properties.capabilityHostKind}' -o table
-Name         State      Kind
------------  ---------  ------
-caphostproj  Succeeded  Agents
-
-$ az rest -m get --url '/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.CognitiveServices/accounts/foundryaksaj3so/projects/proj-aks/connections?api-version=2025-04-01-preview' --query 'value[].{name:name,category:properties.category,auth:properties.authType,target:properties.target}' -o table
-Name            Category           Auth             Target
---------------  -----------------  ---------------  ---------------------------
-acr-connection  ContainerRegistry  ManagedIdentity  acragentaksaj3so.azurecr.io
-
-$ az cognitiveservices account deployment list -g rg-agent-aks-lab -n foundryaksaj3so --query '[].{name:name,version:properties.model.version,sku:sku.name,capacity:sku.capacity}' -o table
-Name        Version     Sku             Capacity
-----------  ----------  --------------  ----------
-gpt-6-luna  2026-09-22  GlobalStandard  30
-
-$ curl -sS 'https://foundryaksaj3so.services.ai.azure.com/api/projects/proj-aks/agents/net-probe?api-version=v1' -H 'Authorization: Bearer <token>' | python3 -c 'import sys,json;v=json.load(sys.stdin)["versions"]["latest"];print(json.dumps({k:v[k] for k in ("name","version","status","definition")},indent=2))'
-{
-  "name": "net-probe",
-  "version": "1",
-  "status": "active",
-  "definition": {
-    "kind": "hosted",
-    "container_protocol_versions": [],
-    "cpu": "0.5",
-    "memory": "1Gi",
-    "environment_variables": {
-      "PYTHONNOUSERSITE": "1",
-      "TARGETS": "http://172.16.7.200,http://hello.lab.internal"
-    },
-    "container_configuration": {
-      "image": "acragentaksaj3so.azurecr.io/netprobe:v1"
-    },
-    "protocol_versions": [
-      {
-        "protocol": "responses",
-        "version": "2.0.0"
-      }
-    ]
-  }
-}
-
-$ curl -sS 'https://foundryaksaj3so.services.ai.azure.com/api/projects/proj-aks/agents/files-agent?api-version=v1' -H 'Authorization: Bearer <token>' | python3 -c 'import sys,json;v=json.load(sys.stdin)["versions"]["latest"];print(json.dumps({k:v[k] for k in ("name","version","status","definition")},indent=2))'
-{
-  "name": "files-agent",
-  "version": "1",
-  "status": "active",
-  "definition": {
-    "kind": "hosted",
-    "container_protocol_versions": [],
-    "cpu": "0.5",
-    "memory": "1Gi",
-    "environment_variables": {
-      "PYTHONNOUSERSITE": "1",
-      "AZURE_AI_MODEL_DEPLOYMENT_NAME": "gpt-6-luna",
-      "CONTAINER_URL": "https://stagentaksaj3so.blob.core.windows.net/agent-files"
-    },
-    "container_configuration": {
-      "image": "acragentaksaj3so.azurecr.io/filesagent:v1"
-    },
-    "protocol_versions": [
-      {
-        "protocol": "responses",
-        "version": "2.0.0"
-      }
-    ]
-  }
-}
+$ az cognitiveservices account deployment list -g rg-agent-aks-lab -n foundryk8saj3so --query '[].{name:name,version:properties.model.version,sku:sku.name}' -o table
+Name        Version     Sku
+----------  ----------  --------------
+gpt-6-luna  2026-09-22  GlobalStandard

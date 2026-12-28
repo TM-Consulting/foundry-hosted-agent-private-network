@@ -1,1494 +1,367 @@
-# Foundry hosted agent with subnet injection: private Storage and AKS access
+# Microsoft Foundry hosted agent running on your own AKS, with subnet injection
 
-| | |
-|---|---|
-| Status | Lab / proof of concept. Not production ready (see section 23) |
-| Tested on | 2026-12-28 |
-| Region | Sweden Central (`swedencentral`) |
-| Resource group | `rg-agent-aks-lab` |
-| Repository | <https://github.com/TM-Consulting/foundry-hosted-agent-private-network> |
+A hosted agent that writes, reads and lists files in a private storage account. Foundry manages the agent; the agent's container runs **on your own AKS cluster**. Hosted agents on your own AKS is a **preview** feature.
+
+Built and tested on 2026-12-28 in `swedencentral`.
 
 ## Contents
 
-1. [Summary](#1-summary)
-2. [Concepts](#2-concepts)
-3. [Architecture](#3-architecture)
-4. [Foundry and AKS: the difference and how they communicate](#4-foundry-and-aks-the-difference-and-how-they-communicate)
-5. [Hosted agent running on your own AKS (preview, not tested)](#5-hosted-agent-running-on-your-own-aks-preview-not-tested)
-6. [Azure resources](#6-azure-resources)
-7. [Network configuration](#7-network-configuration)
-8. [DNS configuration](#8-dns-configuration)
-9. [NSG, routing and firewall](#9-nsg-routing-and-firewall)
-10. [AKS configuration](#10-aks-configuration)
-11. [Storage configuration](#11-storage-configuration)
-12. [Identities and role assignments](#12-identities-and-role-assignments)
-13. [Foundry, registry and agents configuration](#13-foundry-registry-and-agents-configuration)
-14. [The files agent](#14-the-files-agent)
-15. [The network probe agent and the AKS app](#15-the-network-probe-agent-and-the-aks-app)
-16. [Deployment from scratch](#16-deployment-from-scratch)
-17. [How to test](#17-how-to-test)
-18. [Playground examples](#18-playground-examples)
-19. [Traces](#19-traces)
-20. [Verification](#20-verification)
-21. [Troubleshooting](#21-troubleshooting)
-22. [Cost and cleanup](#22-cost-and-cleanup)
-23. [Limits and next steps](#23-limits-and-next-steps)
-24. [Source code](#24-source-code)
-25. [References](#25-references)
+1. [Result](#1-result)
+2. [What Foundry does and what AKS does](#2-what-foundry-does-and-what-aks-does)
+3. [Architecture and request flow](#3-architecture-and-request-flow)
+4. [Azure resources](#4-azure-resources)
+5. [Network, DNS, NSG and network policies](#5-network-dns-nsg-and-network-policies)
+6. [AKS configuration](#6-aks-configuration)
+7. [Identities and role assignments](#7-identities-and-role-assignments)
+8. [Foundry configuration](#8-foundry-configuration)
+9. [Agent code](#9-agent-code)
+10. [Deployment](#10-deployment)
+11. [Tests and results](#11-tests-and-results)
+12. [Monitoring: how to see that requests run on AKS](#12-monitoring-how-to-see-that-requests-run-on-aks)
+13. [Traces](#13-traces)
+14. [Problems met and fixes](#14-problems-met-and-fixes)
+15. [Limits, not tested, cost and cleanup](#15-limits-not-tested-cost-and-cleanup)
+16. [References](#16-references)
 
-## 1. Summary
-
-The goal was to run a **Microsoft Foundry hosted agent** inside our own virtual network and have it **write and read files in a storage account** over a private path. A second test checked that the same kind of agent can call a service running on **AKS** behind an internal load balancer.
-
-| Test | Result |
+| Folder | Content |
 |---|---|
-| Hosted agent becomes `active` in the injected subnet | Passed |
-| Agent writes a file to Blob Storage | Passed (27 bytes) |
-| Agent reads the file back | Passed |
-| Agent lists files; storage host resolves to a private IP | Passed (`172.16.1.7`) |
-| Agent calls AKS internal load balancer by IP | Passed (HTTP 200) |
-| Agent calls AKS internal load balancer by private DNS name | Passed (HTTP 200) |
-| AKS sees the request coming from the agent subnet | Passed (source `172.16.0.122`) |
+| [infra/](infra/) | Bicep templates |
+| [agent/](agent/) | Agent source and Dockerfile |
+| [scripts/](scripts/) | Deploy, test, monitor, verify |
+| [images/](images/) | Screenshots |
+| [verification/](verification/) | Sanitized command outputs |
 
-No Azure Firewall, NSG or route table was needed for any of these.
+## 1. Result
 
-All code, screenshots and command outputs are in the public repository: <https://github.com/TM-Consulting/foundry-hosted-agent-private-network>
-
-Screenshots were taken from the Azure and Foundry portals on 2026-12-28. Grey boxes hide account details, IP addresses and IDs.
-
-## 2. Concepts
-
-| Term | Meaning |
+| Check | Result |
 |---|---|
-| Hosted agent | Your own code, packaged as a container image, run by Foundry Agent Service. Each session runs in its own isolated sandbox |
-| Subnet injection (network injection) | The agent's outbound traffic leaves from a subnet in your VNet, delegated to `Microsoft.App/environments` |
-| Capability host | Resource that enables Agent Service on the account and project |
-| Agent identity | Microsoft Entra identity created for each agent. The code signs in with it; no keys are stored |
-| Private endpoint | A private IP in your VNet for an Azure service |
+| Foundry installed its components on the AKS cluster | Pass |
+| Agent container runs in a Kata-isolated pod on the AKS sandbox node | Pass |
+| Write, read and list files through the agent | Pass |
+| Storage reached on its private IP (`172.16.1.7`) | Pass |
+| Requests visible in the cluster logs | Pass |
+| Traces visible in Foundry | Pass |
 
-Important rules:
+**Figure: Foundry components and agent sandboxes as deployments on AKS**
 
-- Network injection **must be set when the Foundry account is created**. It cannot be added later, removed, or moved to another subnet.
-- The delegated subnet is dedicated to **one** Foundry account. AKS cannot be placed in it.
-- The Foundry account and the VNet must be in the same region.
-- The subnet must be `/27` or larger (`/24` recommended for production) and use RFC 1918 addresses.
+![Foundry components and agent sandboxes as deployments on AKS](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/03-foundry-workloads-on-aks.png)
 
-## 3. Architecture
+## 2. What Foundry does and what AKS does
 
-```
-  Operator laptop
-        |  HTTPS + Entra ID token (Foundry public endpoint, limited to one IP)
-        v
-  +---------------------------- Foundry account / project ----------------------------+
-  |                                                                                   |
-  +----------------------------------------+------------------------------------------+
-                                           | runs the agent in
-                                           v
-  +------------------------------ vnet-agent-aks 172.16.0.0/16 -----------------------+
-  |                                                                                   |
-  |  agent-subnet 172.16.0.0/24  (delegated to Microsoft.App/environments)            |
-  |    hosted agent sandbox                                                           |
-  |        |                                   |                                      |
-  |        v                                   v                                      |
-  |  pe-subnet 172.16.1.0/24             aks-subnet 172.16.4.0/22                     |
-  |    Storage blob   172.16.1.7           internal load balancer 172.16.7.200        |
-  |    Foundry        172.16.1.4-6           -> pod (sample web page)                 |
-  |                                                                                   |
-  +-----------------------------------------------------------------------------------+
-```
-
-### Request flow for "write a file"
-
-1. The caller sends a request to the agent endpoint of the project, with an Entra ID token.
-2. Foundry routes it to the hosted agent sandbox in `agent-subnet`.
-3. The agent code sends the text and the tool definitions to the model (`gpt-6-luna`).
-4. The model asks for the `write_file` tool.
-5. The code uploads the blob. `stagentaksaj3so.blob.core.windows.net` resolves through the private DNS zone to `172.16.1.7`.
-6. The code returns the tool result to the model, which writes the final answer.
-
-### How a name becomes a private IP
-
-```
-agent code asks for  stagentaksaj3so.blob.core.windows.net
-  -> public DNS returns an alias  stagentaksaj3so.privatelink.blob.core.windows.net
-  -> the private DNS zone linked to the VNet answers  172.16.1.7
-  -> traffic goes agent-subnet -> private endpoint in pe-subnet -> Storage
-```
-
-## 4. Foundry and AKS: the difference and how they communicate
-
-**Foundry and AKS do different jobs in this lab.**
-
-| | Microsoft Foundry | AKS (`aks-agent-lab`) |
+| Foundry | Your AKS | You |
 |---|---|---|
-| What it is here | The service that **runs the agent** | A separate application the agent **calls** |
-| What runs on it | `files-agent` and `net-probe` containers | One sample web page (`hello`) |
-| Who manages the servers | Microsoft | You (the node pool) |
-| Visible in `kubectl get pods`? | The agents are **not** there | Only the `hello` pod |
-| Needed for the storage goal? | Yes | **No.** It can be deleted |
+| Agent definitions and versions | Runs the agent containers | Node pools, upgrades, quota |
+| Endpoint and caller authentication | Provides CPU and memory | Network rules |
+| Agent identity | Runs the Foundry components | Pays for nodes, also when idle |
+| Traces and playground | Isolates each session in a Kata VM | |
 
-### How the agent talks to AKS
+The caller sees no difference: the request goes to the Foundry endpoint and the answer comes back from it. The agent code is the same as for Microsoft-managed hosting. What changes is where the container runs.
 
-It is a plain HTTP call over your virtual network. There is no connector, plug-in or registration between Foundry and AKS.
+**The choice is made when the Foundry resource is created.** The property `agentHostingConfigurations` cannot be added to an existing account, and cannot be changed or removed afterwards. That is why this lab has a new Foundry resource.
+
+## 3. Architecture and request flow
 
 ```
-1. You            -> Foundry endpoint        HTTPS + Entra ID token
-2. Foundry        -> agent sandbox           Microsoft runs your container
-3. agent code     -> asks DNS for hello.lab.internal        -> 172.16.7.200
-4. agent sandbox  -> leaves through agent-subnet (e.g. 172.16.0.100)
-5.                -> AKS internal load balancer 172.16.7.200:80   (aks-subnet)
-6.                -> pod 10.244.0.177:80, and the answer goes back the same way
+you / playground
+   | HTTPS
+   v
+Foundry resource (foundryk8s...)          manages agents, checks the caller
+   | HTTPS 443 through the delegated subnet (agent-subnet2)
+   v
+VNet vnet-agent-aks
+   +-- AKS aks-agent-lab
+   |     system pool     cluster system pods
+   |     sandbox pool    foundry-system: router (172.16.7.201), controller, proxies
+   |                     foundry-proj-...: one sandbox pod per agent session
+   |                                       containers: foundry-sandbox-agent,
+   |                                       foundry-sandbox-ingress, agent (your image)
+   +-- pe-subnet   private endpoints: Foundry, file storage, session snapshot storage
 ```
 
-The connection is **started by the agent**. AKS never calls Foundry. These four things make it work:
+1. The caller sends a request to the Foundry project endpoint.
+2. Foundry authenticates it and calls `foundry-router`, an internal load balancer in the cluster.
+3. The controller creates a sandbox pod for the session if none exists.
+4. The router forwards `POST /responses` to the `agent` container.
+5. The agent calls the model through the Foundry project endpoint, and storage with its own identity.
+6. The answer returns the same way.
 
-1. Network injection, so the agent's traffic leaves from your VNet.
-2. An AKS service of type `LoadBalancer` marked internal, with a fixed private IP.
-3. A private DNS record (optional; calling the IP also works).
-4. No NSG blocking the path (the default `AllowVnetInBound` rule allows it).
+## 4. Azure resources
 
-**Azure roles play no part in this call.** The sample page has no authentication: anything in the VNet can call it. A real API on AKS should require a token and check it.
+| Resource | Purpose |
+|---|---|
+| `foundryk8saj3so` / `proj-aks` | Foundry resource and project, bound to AKS |
+| `aks-agent-lab` | Cluster that runs the agents |
+| `acragentaksaj3so` | Agent image `filesagent:v1` |
+| `stagentaksaj3so` | Files written by the agent, container `agent-files` |
+| `stsnapaksaj3so` | Session snapshots used by Foundry |
+| `id-foundry-hosting`, `id-foundry-workload` | Identities Foundry uses with the cluster and the snapshot storage |
+| `vnet-agent-aks` | Network |
+| `appi-agent-lab`, `law-agent-lab` | Traces |
 
-The whole call is this code (from `agent/main.py`):
+**Figure: Resource group**
 
-```python
-with urllib.request.urlopen("http://hello.lab.internal", timeout=10) as r:
-    print(r.status, r.read(200))
-```
+![Resource group](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/01-resource-group.png)
 
-## 5. Hosted agent running on your own AKS (preview, not tested)
+## 5. Network, DNS, NSG and network policies
 
-Microsoft also has a **preview** option where the hosted agent itself runs on **your** AKS cluster. **This lab does not use it, and it was not tested.** The information below is from Microsoft Learn.
-
-| | This lab (tested) | Hosted agent on your own AKS (preview, not tested) |
+| Subnet | Range | Use |
 |---|---|---|
-| Where agent code runs | Microsoft-managed sandbox | A dedicated node pool in your cluster |
-| Chosen when | n/a | When the Foundry resource is created |
-| How Foundry reaches it | n/a | Foundry calls a `foundry-router` load balancer in your cluster on TCP 443 (internal with private networking) |
-| What gets installed | Nothing | An AKS cluster extension installed by Foundry |
-| You manage | VNet, DNS, endpoints | Also the cluster, node pools and egress rules |
+| `agent-subnet2` | 172.16.2.0/24 | Delegated to `Microsoft.App/environments`; Foundry subnet injection |
+| `pe-subnet` | 172.16.1.0/24 | Private endpoints |
+| `aks-subnet` | 172.16.4.0/22 | AKS nodes and internal load balancer |
 
-Requirements listed by Microsoft:
+**Figure: Subnets. agent-subnet (172.16.0.0/24) is left over from the first setup and can be deleted once Azure releases it**
 
-- AKS Standard, Kubernetes 1.31 or later (not AKS Automatic or Arc)
-- Azure CNI Overlay or Pod Subnet, with network policy enabled
-- OIDC issuer and Workload Identity enabled
-- A user node pool on Azure Linux with `KataVmIsolation` (recommended `Standard_D8as_v5`), labelled `agents.ai.azure.com/sandbox-node=true`
-- Foundry account, AKS and storage account in the same subscription; AKS in the Foundry region
-- `Owner`, or `Contributor` plus `Role Based Access Control Administrator`
+![Subnets. agent-subnet (172.16.0.0/24) is left over from the first setup and can be deleted once Azure releases it](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/04-subnets.png)
 
-Some regions send this traffic over the public network (Japan West, Poland Central, Switzerland West, UK West, West Central US). Sweden Central is not in that list.
+AKS uses Azure CNI Overlay: pods `10.244.0.0/16`, services `10.0.0.0/16`, DNS service `10.0.0.10`.
 
-How to create it (Microsoft sample, not run here):
+**DNS.** No custom DNS server. Private DNS zones linked to the VNet: `privatelink.cognitiveservices.azure.com`, `privatelink.openai.azure.com`, `privatelink.services.ai.azure.com`, `privatelink.blob.core.windows.net`. Records are created by the private endpoints.
 
-```bash
-az extension add --name aks-preview --upgrade
-az extension add --name application-insights --upgrade
-azd extension install microsoft.foundry --source azd
-az provider register --namespace Microsoft.KubernetesConfiguration
-git clone https://github.com/Azure-Samples/foundry-hosted-agents-on-your-aks
-# set AZURE_SUBSCRIPTION_ID, AZURE_LOCATION, RESOURCE_GROUP, AKS_NAME, KUBERNETES_VERSION
-# run the provision_aks script once to preview, then again with --apply
-```
-
-Sources: [overview](https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/hosted-agent-own-aks), [prerequisites](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/hosted-agent-own-aks-prerequisites), [network rules](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/byo-aks-network-and-firewall-rules), [feature availability](https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/hosted-agent-own-aks-feature-availability).
-
-## 6. Azure resources
-
-| Name | Type | Purpose |
-|---|---|---|
-| `vnet-agent-aks` | Virtual network | All private traffic |
-| `foundryaksaj3so` | Foundry account (`AIServices`, S0) | Network-injected account |
-| `proj-aks` | Foundry project | Hosts the agents |
-| `gpt-6-luna` (`2026-09-22`) | Model deployment, GlobalStandard, capacity 30 | Used by the files agent |
-| `acragentaksaj3so` | Container registry (Basic) | Agent images `filesagent:v1`, `netprobe:v1` |
-| `stagentaksaj3so` | Storage account (Standard_LRS) | Container `agent-files` |
-| `aks-agent-lab` | AKS 1.36.6, 1 node `Standard_B2s_v2`, Azure CNI Overlay | Target for the network test |
-| `pe-foundryaksaj3so`, `pe-stagentaksaj3so` | Private endpoints | Private access to Foundry and Blob |
-| 5 private DNS zones | See section 8 | Name resolution |
-| `MC_rg-agent-aks-lab_aks-agent-lab_swedencentral` | Resource group | Managed by AKS (nodes, load balancer) |
-
-**Figure: Resource group rg-agent-aks-lab**
-
-![Resource group rg-agent-aks-lab](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/01-resource-group.png)
-
-
-Added for tracing: `law-agent-lab` (Log Analytics workspace) and `appi-agent-lab` (Application Insights), connected to the project as `appinsights`.
-
-## 7. Network configuration
-
-### Subnets
-
-| Subnet | Prefix | Delegation | Content |
-|---|---|---|---|
-| `agent-subnet` | `172.16.0.0/24` | `Microsoft.App/environments` | Agent sandboxes. The platform adds the `legionservicelink` service association link |
-| `pe-subnet` | `172.16.1.0/24` | none | Private endpoints |
-| `aks-subnet` | `172.16.4.0/22` | none | AKS node and internal load balancer |
-
-AKS internal ranges: pods `10.244.0.0/16`, services `10.0.0.0/16`, cluster DNS `10.0.0.10`.
-
-Address ranges to avoid for the agent VNet: `169.254.0.0/16`, `172.30.0.0/16`, `172.31.0.0/16`, `192.0.2.0/24`, `0.0.0.0/8`, `127.0.0.0/8`, `100.100.0.0/17`, `100.100.192.0/19`, `100.100.224.0/19`. Microsoft also says not to put private endpoints in `192.168.0.0/24`.
-
-**Figure: Subnets: only agent-subnet is delegated; no NSG or route table**
-
-![Subnets: only agent-subnet is delegated; no NSG or route table](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/02-subnets.png)
-
-
-### Foundry account networking
-
-Public access is limited to one IP. The agent leaves through the delegated subnet.
-
-**Figure: Foundry firewall: selected networks and private endpoints**
-
-![Foundry firewall: selected networks and private endpoints](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/03-foundry-firewall.png)
-
-
-**Figure: Network injection with the delegated subnet**
-
-![Network injection with the delegated subnet](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/04-foundry-network-injection.png)
-
-
-### Private endpoints
-
-**Figure: Private endpoint of the Foundry account (sub-resource account)**
-
-![Private endpoint of the Foundry account (sub-resource account)](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/05-foundry-private-endpoint.png)
-
-
-**Figure: Private endpoint of the storage account (sub-resource blob)**
-
-![Private endpoint of the storage account (sub-resource blob)](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/06-storage-private-endpoint.png)
-
-
-### Exposure as deployed
-
-| Endpoint | Public access |
-|---|---|
-| Foundry account | Enabled, default `Deny`, one allowed IP. Key authentication disabled |
-| Storage account | Enabled, default `Deny`, one allowed IP (see note below) |
-| Container registry | Public endpoint (Basic SKU), Entra ID authentication |
-| AKS API server | Public (not a private cluster) |
-| AKS sample app | Internal only |
-
-> **Note: the storage network setting differs from the template.** `storage.bicep` sets public network access to `Disabled`. The deployed account is set to `Enabled` with default action `Deny` and one allowed workstation IP, so files can be browsed from that machine. Shared keys and anonymous access are off, and a blob role is required.
->
-> Verified on 2026-12-28 after this setting: the allowed workstation listed the blobs, and the agent wrote and read a file through the private endpoint (`172.16.1.7`). Access from a non-allowed network was not tested.
->
-> To allow no public access at all (as in the template):
->
-> ```bash
-> az storage account update -g rg-agent-aks-lab -n stagentaksaj3so --public-network-access Disabled
-> ```
-
-## 8. DNS configuration
-
-No custom DNS server is used. The VNet uses Azure-provided DNS with private DNS zones linked to it. Auto-registration is off on every link.
-
-### Private DNS zones (all linked to the VNet)
-
-| Zone | Record | IP |
-|---|---|---|
-| `privatelink.blob.core.windows.net` | `stagentaksaj3so` | `172.16.1.7` |
-| `privatelink.cognitiveservices.azure.com` | `foundryaksaj3so` | `172.16.1.4` |
-| `privatelink.openai.azure.com` | `foundryaksaj3so` | `172.16.1.5` |
-| `privatelink.services.ai.azure.com` | `foundryaksaj3so` | `172.16.1.6` |
-| `lab.internal` (custom) | `hello` | `172.16.7.200` |
-
-**Figure: Blob zone record**
-
-![Blob zone record](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/07-dns-blob-records.png)
-
-
-**Figure: Blob zone overview: 2 record sets, 1 VNet link**
-
-![Blob zone overview: 2 record sets, 1 VNet link](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/08-dns-blob-zone.png)
-
-
-**Figure: privatelink.cognitiveservices.azure.com**
-
-![privatelink.cognitiveservices.azure.com](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/09-dns-cognitiveservices.png)
-
-
-**Figure: privatelink.openai.azure.com**
-
-![privatelink.openai.azure.com](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/10-dns-openai.png)
-
-
-**Figure: privatelink.services.ai.azure.com**
-
-![privatelink.services.ai.azure.com](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/11-dns-services-ai.png)
-
-
-**Figure: lab.internal record for the AKS load balancer**
-
-![lab.internal record for the AKS load balancer](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/12-dns-lab-internal.png)
-
-
-**Figure: VNet link of lab.internal**
-
-![VNet link of lab.internal](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/13-dns-vnet-link.png)
-
-
-Records in the `privatelink` zones are created by the private endpoint DNS zone group. The `lab.internal` record is created by `main.bicep` and points to the fixed load balancer IP.
-
-## 9. NSG, routing and firewall
-
-| Where | NSG | Route table | Firewall |
-|---|---|---|---|
-| `agent-subnet` | none | none | none |
-| `pe-subnet` | none | none | none |
-| `aks-subnet` | none | none | none |
-| AKS node network interface | `aks-agentpool-27898768-nsg`, created by AKS | n/a | n/a |
-
-**No NSG was written for this lab.** The only NSG is the one AKS creates in its node resource group. It has no custom rules, only the Azure defaults:
-
-| Direction | Priority | Rule | Source | Destination | Action |
-|---|---|---|---|---|---|
-| Inbound | 65000 | AllowVnetInBound | VirtualNetwork | VirtualNetwork | Allow |
-| Inbound | 65001 | AllowAzureLoadBalancerInBound | AzureLoadBalancer | Any | Allow |
-| Inbound | 65500 | DenyAllInBound | Any | Any | Deny |
-| Outbound | 65000 | AllowVnetOutBound | VirtualNetwork | VirtualNetwork | Allow |
-| Outbound | 65001 | AllowInternetOutBound | Any | Internet | Allow |
-| Outbound | 65500 | DenyAllOutBound | Any | Any | Deny |
-
-The agent reaches AKS because of `AllowVnetInBound`.
-
-**Figure: AKS node NSG**
-
-![AKS node NSG](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/14-nsg-aks-nodes.png)
-
-
-### If you add an NSG or firewall later (not tested here)
-
-Microsoft's networking guidance says to allow the `AzureActiveDirectory` service tag and the identity endpoints, and not to use TLS inspection. From the agent subnet you also need TCP 443 to the private endpoint subnet and the application port (here TCP 80) to the AKS load balancer.
-
-## 10. AKS configuration
-
-| Setting | Value |
-|---|---|
-| Kubernetes version | 1.36.6 |
-| Node pool | `sys`, System mode, 1 x `Standard_B2s_v2`, Ubuntu 24.04 |
-| Network plugin | Azure CNI Overlay |
-| Pod CIDR / service CIDR / DNS IP | `10.244.0.0/16` / `10.0.0.0/16` / `10.0.0.10` |
-| Network policy | none |
-| Outbound type | Load balancer (AKS creates a public load balancer `kubernetes` for outbound traffic) |
-| API server | Public, no authorized IP ranges |
-| Identity | System-assigned, `Network Contributor` on the VNet |
-| Application load balancer | `kubernetes-internal`, frontend `172.16.7.200`, port 80 |
-
-**Figure: AKS overview and properties**
-
-![AKS overview and properties](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/15-aks-overview.png)
-
-
-**Figure: AKS network profile**
-
-![AKS network profile](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/16-aks-networking.png)
-
-
-**Figure: Node pool**
-
-![Node pool](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/17-aks-node-pool.png)
-
-
-**Figure: Kubernetes services: hello-internal has a private external IP**
-
-![Kubernetes services: hello-internal has a private external IP](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/18-aks-services.png)
-
-
-**Figure: Internal load balancer frontend IP**
-
-![Internal load balancer frontend IP](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/19-aks-internal-lb.png)
-
-
-Manifest: [`k8s/app.yaml`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/k8s/app.yaml)
-
-## 11. Storage configuration
-
-| Setting | Value |
-|---|---|
-| Kind / SKU | StorageV2 / Standard_LRS |
-| Public network access | Enabled from selected networks (one IP), default `Deny` |
-| Shared key access | Disabled |
-| Blob anonymous access | Disabled |
-| Secure transfer / minimum TLS | Required / 1.2 |
-| Container | `agent-files` |
-
-**Figure: Storage networking**
-
-![Storage networking](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/20-storage-networking.png)
-
-
-**Figure: Storage configuration**
-
-![Storage configuration](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/21-storage-configuration.png)
-
-
-**Figure: Files written by the agent**
-
-![Files written by the agent](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/23-container-files.png)
-
-
-## 12. Identities and role assignments
-
-| Identity | Role | Scope | Why | Created by |
-|---|---|---|---|---|
-| Project managed identity | `AcrPull` | Registry | Pull the agent image | `main.bicep` |
-| `files-agent` identity | `Storage Blob Data Contributor` | Container `agent-files` | Read and write files | `storage.sh` |
-| `files-agent` identity | `AcrPull` | Registry | Pull the image | `storage.sh` |
-| `net-probe` identity | `AcrPull` | Registry | Pull the image | `run.sh` |
-| AKS cluster identity | `Network Contributor` | VNet | Create the internal load balancer | `main.bicep` |
-| AKS identity | `Contributor` | AKS node resource group | Manage nodes | AKS (automatic) |
-| Deploying user | `Foundry User` | Foundry account | Create and call agents | `main.bicep` |
-| Deploying user | `Storage Blob Data Contributor` | Storage account | Browse files | Added by hand in the portal |
-
-The deploying user also needs `Owner` (or equivalent) on the subscription, to create resources and role assignments.
-
-The agent identity exists only after the agent is created. That is why the scripts assign its roles after the create call.
-
-The deploying user also has `Owner`, `Foundry Owner` and `Foundry User` inherited from the subscription.
-
-**Figure: Role assignments on the storage account (user names hidden)**
-
-![Role assignments on the storage account (user names hidden)](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/22-storage-role-assignments.png)
-
-
-### Commands used for the agent roles (from `storage.sh`)
-
-```bash
-az role assignment create --assignee-object-id "$AGENT_PID" --assignee-principal-type ServicePrincipal \
-  --role "Storage Blob Data Contributor" --scope "<container resource id>"
-az role assignment create --assignee-object-id "$AGENT_PID" --assignee-principal-type ServicePrincipal \
-  --role AcrPull --scope "<registry resource id>"
-```
-
-`AGENT_PID` is `instance_identity.principal_id` from the response of the create-agent call. A new agent identity starts with no permissions, and hosted agent code cannot use the project identity.
-
-### Role assignments in the portal
-
-**Figure: Container agent-files: the files-agent identity has Storage Blob Data Contributor**
-
-![Container agent-files: the files-agent identity has Storage Blob Data Contributor](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/33-roles-container.png)
-
-**Figure: Registry: AcrPull for the project identity and both agent identities**
-
-![Registry: AcrPull for the project identity and both agent identities](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/34-roles-registry.png)
-
-**Figure: VNet: Network Contributor for the AKS identity (to create its load balancer, not for Foundry)**
-
-![VNet: Network Contributor for the AKS identity (to create its load balancer, not for Foundry)](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/35-roles-vnet.png)
-
-
-## 13. Foundry, registry and agents configuration
-
-| Item | Value |
-|---|---|
-| Account capability host | `foundryaksaj3so@aml_aiagentservice`, created automatically |
-| Project capability host | `caphostproj`, kind `Agents`, no Cosmos DB, AI Search or Storage connections |
-| Project connection | `acr-connection`, ContainerRegistry, managed identity |
-| Model | `gpt-6-luna` 2026-09-22, GlobalStandard, capacity 30 |
-| Agents | `files-agent` v1 and `net-probe` v1, 0.5 CPU, 1 GiB, protocol `responses` 2.0.0 |
-
-The exact REST calls are in the `run.sh` and `storage.sh` listings in the source code section.
-
-**Figure: Registry repositories**
-
-![Registry repositories](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/24-registry-repositories.png)
-
-
-**Figure: Both hosted agents running in the Foundry portal**
-
-![Both hosted agents running in the Foundry portal](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/25-foundry-agents.png)
-
-
-## 14. The files agent
-
-Folder `agent-storage/`. Agent name `files-agent`, version 1, 0.5 CPU, 1 GiB memory, protocol `responses` 2.0.0.
-
-### Tools
-
-| Tool | Parameters | Behaviour |
-|---|---|---|
-| `write_file` | `name`, `content` | Creates the blob, or **overwrites** it |
-| `read_file` | `name` | Returns the first 20,000 characters as UTF-8 text |
-| `list_files` | none | Returns blob names and the storage IP (to check the private path) |
-
-The tool loop stops after 6 rounds. Tool errors are returned as text, so permission or network problems appear in the answer. The raw tool results are appended to every answer (useful for testing).
-
-### Settings
-
-| Environment variable | Set by | Value |
-|---|---|---|
-| `CONTAINER_URL` | `storage.sh` | URL of the `agent-files` container |
-| `AZURE_AI_MODEL_DEPLOYMENT_NAME` | `storage.sh` | `gpt-6-luna` |
-| `PYTHONNOUSERSITE` | `storage.sh` | `1` |
-| `FOUNDRY_PROJECT_ENDPOINT` | Foundry (automatic) | Project endpoint |
-
-### Container image
-
-| Item | Value |
-|---|---|
-| Base image | `python:3.12-slim`, `uv` 0.11.7 |
-| Libraries from `uv.lock` | `azure-ai-agentserver-responses` 2.1.0, `azure-ai-projects` 2.0.1, `azure-identity` 1.25.3, `openai` < 3, `httpx` < 1, `debugpy` |
-| Added in the Dockerfile | `azure-storage-blob` >= 12.19, < 13 (not locked) |
-| Port | 8088 |
-| Build | In the registry with `az acr build`, platform `linux/amd64`. No local Docker needed |
-| Secrets in the image | None |
-
-Full source and Dockerfile are in the source code section.
-
-## 15. The network probe agent and the AKS app
-
-`agent/main.py` (agent `net-probe`) has no model. For each URL in `TARGETS` it reports DNS resolution, TCP connection, HTTP status and the first 200 characters of the body. `TARGETS` is `http://172.16.7.200,http://hello.lab.internal`.
-
-`k8s/app.yaml` deploys the Microsoft sample page (`mcr.microsoft.com/azuredocs/aks-helloworld:v1`) and an internal load balancer with the fixed IP `172.16.7.200`. `externalTrafficPolicy: Local` keeps the caller's source IP in the log.
-
-> **Do not rely on "TCP ok" alone.** Inside the sandbox the TCP connection succeeded (local address `169.254.0.2`) even when no backend was running. Only an HTTP response proves the target is reachable.
-
-## 16. Deployment from scratch
-
-### 9.1 Prerequisites
-
-- Azure CLI with Bicep (tested with 2.74.0), `bash`, `curl`, `python3`
-- `az login` on the target subscription
-- `Owner` on the subscription
-- vCPU quota for one `Standard_B2s_v2` node and model quota for `gpt-6-luna` in the region
-- `kubectl` and Docker are **not** needed
-
-### 9.2 Files
-
-| File | Content |
-|---|---|
-| `main.bicep` | VNet, Foundry account with injection, project, private endpoint, DNS, registry, AKS, roles |
-| `run.sh` | Capability host, registry connection, probe image, AKS app, probe agent, test |
-| `storage.bicep` | Storage account, container, private endpoint, DNS zone, model deployment |
-| `storage.sh` | Deploys `storage.bicep`, builds the image, creates `files-agent`, assigns roles, tests |
-| `agent/`, `agent-storage/` | Agent code and Dockerfiles |
-| `k8s/app.yaml` | AKS sample app |
-
-### 9.3 Step 1: providers and resource group
-
-```bash
-for p in Microsoft.App Microsoft.ContainerService Microsoft.CognitiveServices \
-         Microsoft.ContainerRegistry Microsoft.Network; do
-  az provider register -n $p --wait
-done
-# Microsoft.Storage must also be registered
-az group create -n rg-agent-aks-lab -l swedencentral
-```
-
-The scripts use the resource group name `rg-agent-aks-lab`. Resource name suffixes are derived from the resource group ID, so **names differ in another subscription or resource group**. Replace `aj3so` in the commands below with your suffix.
-
-### 9.4 Step 2: infrastructure
-
-```bash
-cd agent-aks-lab
-az deployment group create -g rg-agent-aks-lab -n lab -f main.bicep \
-  -p myIp=<your-public-ip> \
-     myObjectId=$(az ad signed-in-user show --query id -o tsv)
-```
-
-The deployment name must be `lab`: the scripts read its outputs.
-
-Durations seen in this run (they can vary a lot):
-
-| Step | Duration |
-|---|---|
-| Injected Foundry account | Up to about 15 minutes |
-| Project | About 15 minutes |
-| Capability host, private endpoint, roles | A few minutes |
-
-### 9.5 Step 3: capability host and AKS test
-
-```bash
-./run.sh
-```
-
-It does, in order:
-
-1. Creates the project capability host (`capabilityHostKind: Agents`, no Cosmos DB, AI Search or Storage connections).
-2. Creates the registry connection (`ContainerRegistry`, managed identity).
-3. Builds `netprobe:v1`.
-4. Applies `k8s/app.yaml` through `az aks command invoke`.
-5. Creates the agent `net-probe`, grants `AcrPull` to its identity, waits for `active`.
-6. Calls the agent and prints the AKS log.
-
-### 9.6 Step 4: storage
-
-```bash
-./storage.sh
-```
-
-It deploys `storage.bicep`, builds `filesagent:v1`, creates `files-agent`, grants the two roles, waits for `active`, waits 90 seconds for role propagation and runs three test requests.
-
-### 9.7 Re-running
-
-`run.sh` and `storage.sh` are written for a **first run**. They create the agent and watch version 1, so they fail if the agent already exists. To ship a code change, build a new tag and create a new version:
-
-```bash
-az acr build -r acragentaksaj3so -t filesagent:v2 --platform linux/amd64 ./agent-storage
-# then POST {BASE}/agents/files-agent/versions?api-version=v1
-# with {"definition": { ...same as version 1, image tag v2... }}
-```
-
-Running `storage.sh` or `storage.bicep` again resets storage public network access to `Disabled`, which also blocks browsing from the workstation.
-
-### Step 5: tracing
-
-```bash
-az deployment group create -g rg-agent-aks-lab -n tracing -f tracing.bicep -p accountName=foundryaksaj3so
-```
-
-## 17. How to test
-
-```bash
-BASE=https://foundryaksaj3so.services.ai.azure.com/api/projects/proj-aks
-TOKEN=$(az account get-access-token --resource https://ai.azure.com --query accessToken -o tsv)
-
-curl -sS -X POST "$BASE/agents/files-agent/endpoint/protocols/openai/responses?api-version=v1" \
-  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"input":"Write a file hello.txt containing: written by the hosted agent"}'
-```
-
-Other requests: `Read hello.txt and quote it`, `List the files and tell me the storage IP`.
-
-Your public IP must be the one allowed on the Foundry account.
-
-### Results recorded on 2026-12-28
+Output ([`verification/03-dns.txt`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/verification/03-dns.txt)):
 
 ```text
-write_file -> {"written": "hello.txt", "bytes": 27}
-read_file  -> {"name": "hello.txt", "content": "written by the hosted agent"}
-list_files -> {"files": ["hello.txt"], "storage_ip": "172.16.1.7"}
+$ az network private-dns record-set a list -g rg-agent-aks-lab -z privatelink.blob.core.windows.net --query '[].{record:name,ip:aRecords[0].ipv4Address}' -o table
+Record           Ip
+---------------  ----------
+stagentaksaj3so  172.16.1.7
+stsnapaksaj3so   172.16.1.8
+
+$ az network private-dns record-set a list -g rg-agent-aks-lab -z privatelink.cognitiveservices.azure.com --query '[].{record:name,ip:aRecords[0].ipv4Address}' -o table
+Record           Ip
+---------------  ----------
+foundryk8saj3so  172.16.1.9
+
+$ az network private-dns record-set a list -g rg-agent-aks-lab -z privatelink.openai.azure.com --query '[].{record:name,ip:aRecords[0].ipv4Address}' -o table
+Record           Ip
+---------------  -----------
+foundryk8saj3so  172.16.1.10
+
+$ az network private-dns record-set a list -g rg-agent-aks-lab -z privatelink.services.ai.azure.com --query '[].{record:name,ip:aRecords[0].ipv4Address}' -o table
+Record           Ip
+---------------  -----------
+foundryk8saj3so  172.16.1.11
 ```
 
-Network probe (body shortened):
+**NSG.** None was written for this lab. The only NSG is the one AKS creates on its nodes, with no custom rules.
 
-```json
-[
-  {"url": "http://172.16.7.200", "dns": ["172.16.7.200"], "tcp": "ok", "http": 200},
-  {"url": "http://hello.lab.internal", "dns": ["172.16.7.200"], "tcp": "ok", "http": 200}
-]
-```
+**Network policies.** The cluster uses the Azure network policy engine, which the preview requires. Foundry adds its own policies in the agent namespace, including a default deny for sandboxes.
 
-AKS log:
+Output ([`verification/02-network.txt`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/verification/02-network.txt)):
 
 ```text
-172.16.0.122 - - [28/Dec/2026:14:49:22 +0000] "GET / HTTP/1.1" 200 627 "-" "Python-urllib/3.12" "-"
-```
-
-## 18. Playground examples
-
-In the Foundry portal open the project `proj-aks`, then **Build > Agents**, pick an agent and use **Playground**. The right panel streams the container logs.
-
-| Agent | Prompt | Result |
-|---|---|---|
-| `files-agent` | Write a file playground.txt containing: tested from the Foundry playground. Then read it back. | 35 bytes written and read back |
-| `files-agent` | List the files and tell me the storage IP | 5 files, `172.16.1.7` |
-| `net-probe` | probe | HTTP 200 from both AKS addresses |
-
-**Figure: Write and read from the playground**
-
-![Write and read from the playground](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/26-playground-write-read.png)
-
-
-**Figure: List files and private storage IP**
-
-![List files and private storage IP](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/27-playground-list-files.png)
-
-
-**Figure: net-probe reaching AKS**
-
-![net-probe reaching AKS](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/30-playground-net-probe.png)
-
-
-**Figure: Agent details and endpoint**
-
-![Agent details and endpoint](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/28-agent-details.png)
-
-
-**Figure: Agent identity**
-
-![Agent identity](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/29-agent-identity.png)
-
-
-## 19. Traces
-
-Tracing needs an Application Insights resource connected to the project. `tracing.bicep` creates it. No code change or new agent version was needed.
-
-```bash
-az deployment group create -g rg-agent-aks-lab -n tracing -f tracing.bicep -p accountName=foundryaksaj3so
-```
-
-View them under **Build > Agents > (agent) > Traces**. Reading traces needs `Log Analytics Reader` on the Application Insights resource (an `Owner` already has it).
-
-**Figure: Trace list with duration and tokens**
-
-![Trace list with duration and tokens](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/31-traces-list.png)
-
-
-**Figure: Spans of one invoke_agent trace**
-
-![Spans of one invoke_agent trace](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/32-trace-detail.png)
-
-
-What to expect: the model calls (the rows with tokens) appear as separate traces from `invoke_agent`, and the storage and AKS calls are not inside that tree. The likely reason is that the code runs its work in a thread pool, which does not carry the trace context. All outbound calls are still recorded, and can be queried:
-
-```text
-$ az monitor log-analytics query -w <workspace-id> --analytics-query "AppDependencies | where TimeGenerated > ago(1h) | summarize calls=count() by AppRoleName, DependencyType, Target, ResultCode | order by AppRoleName asc, Target asc" -o table
-AppRoleName    DependencyType    ResultCode    TableName      Target                                      Calls
--------------  ----------------  ------------  -------------  ------------------------------------------  -------
-files-agent    HTTP              200           PrimaryResult  100.64.100.2                                1
-files-agent    HTTP              200           PrimaryResult  100.64.100.2:None                           3
-files-agent    HTTP              0             PrimaryResult  169.254.169.254                             1
-files-agent    InProc            0             PrimaryResult  ContainerClient.download_blob               1
-files-agent    InProc            0             PrimaryResult  ContainerClient.list_blobs                  1
-files-agent    InProc            0             PrimaryResult  ContainerClient.upload_blob                 1
-files-agent    InProc            0             PrimaryResult  ContainerOperations.list_blob_flat_segment  1
-files-agent    HTTP              200           PrimaryResult  foundryaksaj3so.services.ai.azure.com       5
-files-agent    HTTP              200           PrimaryResult  foundryaksaj3so.services.ai.azure.com:None  4
-files-agent    HTTP              201           PrimaryResult  foundryaksaj3so.services.ai.azure.com:None  2
-files-agent    HTTP              200           PrimaryResult  settings.sdk.monitor.azure.com              2
-files-agent    Azure blob        201           PrimaryResult  stagentaksaj3so.blob.core.windows.net:None  1
-files-agent    Azure blob        206           PrimaryResult  stagentaksaj3so.blob.core.windows.net:None  1
-files-agent    Azure blob        200           PrimaryResult  stagentaksaj3so.blob.core.windows.net:None  1
-net-probe      HTTP              200           PrimaryResult  100.64.100.2:None                           1
-net-probe      HTTP              0             PrimaryResult  169.254.169.254                             1
-net-probe      HTTP              200           PrimaryResult  172.16.7.200                                1
-net-probe      HTTP              200           PrimaryResult  foundryaksaj3so.services.ai.azure.com:None  1
-net-probe      HTTP              200           PrimaryResult  hello.lab.internal                          1
-net-probe      HTTP              200           PrimaryResult  settings.sdk.monitor.azure.com              2
-responsesapi   AI                0             PrimaryResult  unknown                                     10
-```
-
-`172.16.7.200` and `hello.lab.internal` are the calls to AKS; `stagentaksaj3so.blob.core.windows.net` is storage. `169.254.169.254` with result 0 is the managed identity probe. `100.64.100.2` is an internal platform address that was not identified.
-
-## 20. Verification
-
-Each block shows the command and its real output, captured on 2026-12-28. IDs, IP address and tokens are replaced by placeholders. Raw files: [`verification/`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/tree/main/verification).
-
-### Resources
-
-```text
-$ az resource list -g rg-agent-aks-lab --query '[].{name:name,resourceType:type}' -o table
-Name                                                         ResourceType
------------------------------------------------------------  -----------------------------------------------------
-privatelink.cognitiveservices.azure.com                      Microsoft.Network/privateDnsZones
-acragentaksaj3so                                             Microsoft.ContainerRegistry/registries
-privatelink.openai.azure.com                                 Microsoft.Network/privateDnsZones
-privatelink.services.ai.azure.com                            Microsoft.Network/privateDnsZones
-lab.internal                                                 Microsoft.Network/privateDnsZones
-vnet-agent-aks                                               Microsoft.Network/virtualNetworks
-foundryaksaj3so                                              Microsoft.CognitiveServices/accounts
-aks-agent-lab                                                Microsoft.ContainerService/managedClusters
-privatelink.cognitiveservices.azure.com/link                 Microsoft.Network/privateDnsZones/virtualNetworkLinks
-privatelink.services.ai.azure.com/link                       Microsoft.Network/privateDnsZones/virtualNetworkLinks
-lab.internal/link                                            Microsoft.Network/privateDnsZones/virtualNetworkLinks
-privatelink.openai.azure.com/link                            Microsoft.Network/privateDnsZones/virtualNetworkLinks
-foundryaksaj3so/proj-aks                                     Microsoft.CognitiveServices/accounts/projects
-pe-foundryaksaj3so                                           Microsoft.Network/privateEndpoints
-pe-foundryaksaj3so.nic.ba5694f1-9d2b-46a3-9513-63cf20471f0f  Microsoft.Network/networkInterfaces
-stagentaksaj3so                                              Microsoft.Storage/storageAccounts
-privatelink.blob.core.windows.net                            Microsoft.Network/privateDnsZones
-pe-stagentaksaj3so                                           Microsoft.Network/privateEndpoints
-privatelink.blob.core.windows.net/link                       Microsoft.Network/privateDnsZones/virtualNetworkLinks
-pe-stagentaksaj3so.nic.697ac610-9244-4217-af78-362847f765da  Microsoft.Network/networkInterfaces
-```
-
-### Subnets and private endpoints
-
-```text
-$ az network vnet subnet list -g rg-agent-aks-lab --vnet-name vnet-agent-aks --query '[].{name:name,prefix:addressPrefix,delegation:delegations[0].serviceName,nsg:networkSecurityGroup.id,routeTable:routeTable.id}' -o table
-Name          Prefix         Delegation
-------------  -------------  --------------------------
-agent-subnet  172.16.0.0/24  Microsoft.App/environments
-pe-subnet     172.16.1.0/24
-aks-subnet    172.16.4.0/22
+$ az network vnet subnet list -g rg-agent-aks-lab --vnet-name vnet-agent-aks --query '[].{name:name,prefix:addressPrefix,delegation:delegations[0].serviceName,nsg:networkSecurityGroup.id}' -o table
+Name           Prefix         Delegation
+-------------  -------------  --------------------------
+agent-subnet   172.16.0.0/24  Microsoft.App/environments
+pe-subnet      172.16.1.0/24
+aks-subnet     172.16.4.0/22
+agent-subnet2  172.16.2.0/24  Microsoft.App/environments
 
 $ az network private-endpoint list -g rg-agent-aks-lab --query '[].{name:name,group:privateLinkServiceConnections[0].groupIds[0],status:privateLinkServiceConnections[0].privateLinkServiceConnectionState.status}' -o table
 Name                Group    Status
 ------------------  -------  --------
-pe-foundryaksaj3so  account  Approved
+pe-foundryk8saj3so  account  Approved
 pe-stagentaksaj3so  blob     Approved
-```
+pe-stsnapaksaj3so   blob     Approved
 
-### Private DNS records and links
-
-```text
-$ az network private-dns record-set a list -g rg-agent-aks-lab -z lab.internal --query '[].{record:name,ip:aRecords[0].ipv4Address,ttl:ttl}' -o table
-Record    Ip            Ttl
---------  ------------  -----
-hello     172.16.7.200  60
-
-$ az network private-dns link vnet list -g rg-agent-aks-lab -z lab.internal --query '[].{link:name,state:virtualNetworkLinkState,autoRegistration:registrationEnabled}' -o table
-Link    State      AutoRegistration
-------  ---------  ------------------
-link    Completed  False
-
-$ az network private-dns record-set a list -g rg-agent-aks-lab -z privatelink.blob.core.windows.net --query '[].{record:name,ip:aRecords[0].ipv4Address,ttl:ttl}' -o table
-Record           Ip          Ttl
----------------  ----------  -----
-stagentaksaj3so  172.16.1.7  10
-
-$ az network private-dns link vnet list -g rg-agent-aks-lab -z privatelink.blob.core.windows.net --query '[].{link:name,state:virtualNetworkLinkState,autoRegistration:registrationEnabled}' -o table
-Link    State      AutoRegistration
-------  ---------  ------------------
-link    Completed  False
-
-$ az network private-dns record-set a list -g rg-agent-aks-lab -z privatelink.cognitiveservices.azure.com --query '[].{record:name,ip:aRecords[0].ipv4Address,ttl:ttl}' -o table
-Record           Ip          Ttl
----------------  ----------  -----
-foundryaksaj3so  172.16.1.4  10
-
-$ az network private-dns link vnet list -g rg-agent-aks-lab -z privatelink.cognitiveservices.azure.com --query '[].{link:name,state:virtualNetworkLinkState,autoRegistration:registrationEnabled}' -o table
-Link    State      AutoRegistration
-------  ---------  ------------------
-link    Completed  False
-
-$ az network private-dns record-set a list -g rg-agent-aks-lab -z privatelink.openai.azure.com --query '[].{record:name,ip:aRecords[0].ipv4Address,ttl:ttl}' -o table
-Record           Ip          Ttl
----------------  ----------  -----
-foundryaksaj3so  172.16.1.5  10
-
-$ az network private-dns link vnet list -g rg-agent-aks-lab -z privatelink.openai.azure.com --query '[].{link:name,state:virtualNetworkLinkState,autoRegistration:registrationEnabled}' -o table
-Link    State      AutoRegistration
-------  ---------  ------------------
-link    Completed  False
-
-$ az network private-dns record-set a list -g rg-agent-aks-lab -z privatelink.services.ai.azure.com --query '[].{record:name,ip:aRecords[0].ipv4Address,ttl:ttl}' -o table
-Record           Ip          Ttl
----------------  ----------  -----
-foundryaksaj3so  172.16.1.6  10
-
-$ az network private-dns link vnet list -g rg-agent-aks-lab -z privatelink.services.ai.azure.com --query '[].{link:name,state:virtualNetworkLinkState,autoRegistration:registrationEnabled}' -o table
-Link    State      AutoRegistration
-------  ---------  ------------------
-link    Completed  False
-```
-
-### NSG and rules
-
-```text
 $ az network nsg list -g MC_rg-agent-aks-lab_aks-agent-lab_swedencentral --query '[].{name:name,customRules:length(securityRules)}' -o table
 Name                        CustomRules
 --------------------------  -------------
 aks-agentpool-27898768-nsg  0
-
-$ az network nsg show -g MC_rg-agent-aks-lab_aks-agent-lab_swedencentral -n aks-agentpool-27898768-nsg --query 'defaultSecurityRules[].{priority:priority,direction:direction,name:name,access:access,source:sourceAddressPrefix,destination:destinationAddressPrefix}' -o table
-Priority    Direction    Name                           Access    Source             Destination
-----------  -----------  -----------------------------  --------  -----------------  --------------
-65000       Inbound      AllowVnetInBound               Allow     VirtualNetwork     VirtualNetwork
-65001       Inbound      AllowAzureLoadBalancerInBound  Allow     AzureLoadBalancer  *
-65500       Inbound      DenyAllInBound                 Deny      *                  *
-65000       Outbound     AllowVnetOutBound              Allow     VirtualNetwork     VirtualNetwork
-65001       Outbound     AllowInternetOutBound          Allow     *                  Internet
-65500       Outbound     DenyAllOutBound                Deny      *                  *
 ```
 
-### AKS cluster, workloads and load balancer
+## 6. AKS configuration
+
+| Setting | Value | Required by the preview |
+|---|---|---|
+| SKU | Standard AKS (not Automatic) | yes |
+| Kubernetes | 1.36 | 1.31 or later |
+| OIDC issuer and workload identity | enabled | yes |
+| Network | Azure CNI Overlay with network policy | yes |
+| Cluster identity | managed identity | yes |
+| Entra sign-in with Azure RBAC | enabled | used by this lab |
+| `system` pool | 1 x Standard_D4ds_v5, Azure Linux | |
+| `sandbox` pool | 1 x Standard_D8as_v5, Azure Linux, `KataVmIsolation`, label `agents.ai.azure.com/sandbox-node=true` | yes |
+
+**Figure: AKS overview**
+
+![AKS overview](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/05-aks-overview.png)
+
+**Figure: Node pools**
+
+![Node pools](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/02-aks-node-pools.png)
+
+Output ([`verification/04-aks.txt`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/verification/04-aks.txt)):
 
 ```text
-$ az aks show -g rg-agent-aks-lab -n aks-agent-lab --query '{version:currentKubernetesVersion,network:networkProfile.{plugin:networkPlugin,mode:networkPluginMode,podCidr:podCidr,serviceCidr:serviceCidr,dnsServiceIP:dnsServiceIp,outbound:outboundType,loadBalancer:loadBalancerSku},nodePool:agentPoolProfiles[0].{name:name,count:count,vmSize:vmSize,os:osSku,mode:mode},identity:identity.type}' -o json
+$ az aks show -g rg-agent-aks-lab -n aks-agent-lab --query '{version:currentKubernetesVersion,oidc:oidcIssuerProfile.enabled,workloadIdentity:securityProfile.workloadIdentity.enabled,azureRbac:aadProfile.enableAzureRbac,plugin:networkProfile.networkPlugin,mode:networkProfile.networkPluginMode,policy:networkProfile.networkPolicy}' -o json
 {
-  "identity": "SystemAssigned",
-  "network": {
-    "dnsServiceIP": "10.0.0.10",
-    "loadBalancer": "standard",
-    "mode": "overlay",
-    "outbound": "loadBalancer",
-    "plugin": "azure",
-    "podCidr": "10.244.0.0/16",
-    "serviceCidr": "10.0.0.0/16"
-  },
-  "nodePool": {
-    "count": 1,
-    "mode": "System",
-    "name": "sys",
-    "os": "Ubuntu",
-    "vmSize": "Standard_B2s_v2"
-  },
-  "version": "1.36.6"
+  "azureRbac": true,
+  "mode": "overlay",
+  "oidc": true,
+  "plugin": "azure",
+  "policy": "azure",
+  "version": "1.36.6",
+  "workloadIdentity": true
 }
 
-$ az aks command invoke -g rg-agent-aks-lab -n aks-agent-lab --command 'kubectl get nodes -o wide; kubectl get deploy,pods,svc -o wide; kubectl describe svc hello-internal' --query logs -o tsv
-NAME                          STATUS   ROLES    AGE   VERSION   INTERNAL-IP   EXTERNAL-IP   OS-IMAGE             KERNEL-VERSION             CONTAINER-RUNTIME
-aks-sys-29264956-vmss000000   Ready    <none>   64m   v1.36.6   172.16.4.4    <none>        Ubuntu 24.04.5 LTS   6.8.0-1077-azure (amd64)   containerd://2.3.7-6
-NAME                    READY   UP-TO-DATE   AVAILABLE   AGE   CONTAINERS   IMAGES                                          SELECTOR
-deployment.apps/hello   1/1     1            1           32m   nginx        mcr.microsoft.com/azuredocs/aks-helloworld:v1   app=hello
+$ az aks nodepool list -g rg-agent-aks-lab --cluster-name aks-agent-lab --query '[].{name:name,mode:mode,size:vmSize,count:count,os:osSku,runtime:workloadRuntime,image:nodeImageVersion}' -o table
+Name     Mode    Size              Count    Os          Image                                 Runtime
+-------  ------  ----------------  -------  ----------  ------------------------------------  ---------------
+system   System  Standard_D4ds_v5  1        AzureLinux  AKSAzureLinux-V3gen2-202612.17.0
+sandbox  User    Standard_D8as_v5  1        AzureLinux  AKSAzureLinux-V3katagen2-202612.17.0  KataVmIsolation
 
-NAME                         READY   STATUS    RESTARTS   AGE   IP             NODE                          NOMINATED NODE   READINESS GATES
-pod/hello-654ccf454f-5vqtd   1/1     Running   0          27m   10.244.0.177   aks-sys-29264956-vmss000000   <none>           <none>
-
-NAME                     TYPE           CLUSTER-IP   EXTERNAL-IP    PORT(S)        AGE   SELECTOR
-service/hello-internal   LoadBalancer   10.0.13.41   172.16.7.200   80:31746/TCP   32m   app=hello
-service/kubernetes       ClusterIP      10.0.0.1     <none>         443/TCP        65m   <none>
-Name:                     hello-internal
-Namespace:                default
-Labels:                   <none>
-Annotations:              service.beta.kubernetes.io/azure-load-balancer-internal: true
-                          service.beta.kubernetes.io/azure-load-balancer-ipv4: 172.16.7.200
-Selector:                 app=hello
-Type:                     LoadBalancer
-IP Family Policy:         SingleStack
-IP Families:              IPv4
-IP:                       10.0.13.41
-IPs:                      10.0.13.41
-LoadBalancer Ingress:     172.16.7.200 (VIP)
-Port:                     <unset>  80/TCP
-TargetPort:               80/TCP
-NodePort:                 <unset>  31746/TCP
-Endpoints:                10.244.0.177:80
-Session Affinity:         None
-External Traffic Policy:  Local
-Internal Traffic Policy:  Cluster
-HealthCheck NodePort:     32614
-Events:
-  Type    Reason                Age   From                Message
-  ----    ------                ----  ----                -------
-  Normal  EnsuringLoadBalancer  32m   service-controller  Ensuring load balancer
-  Normal  EnsuredLoadBalancer   32m   service-controller  Ensured load balancer
-
-
-$ az network lb list -g MC_rg-agent-aks-lab_aks-agent-lab_swedencentral --query '[].{name:name,privateIP:frontendIPConfigurations[0].privateIPAddress}' -o table
-Name                 PrivateIP
--------------------  ------------
-kubernetes
-kubernetes-internal  172.16.7.200
+$ az rest -m get --url 'https://management.azure.com/subscriptions/<subscription-id>/resourcegroups/rg-agent-aks-lab/providers/Microsoft.ContainerService/managedClusters/aks-agent-lab/providers/Microsoft.KubernetesConfiguration/extensions?api-version=2023-05-01' --query 'value[].{name:name,type:properties.extensionType,state:properties.provisioningState}' -o table
+Name                                State
+----------------------------------  ---------
+foundry-hosted-agents-168625b8dc5a  Succeeded
 ```
 
-### Foundry account, capability hosts, connection, model and agents
+What Foundry installed (cluster extension `Microsoft.Foundry.HostedAgents`):
+
+Output ([`verification/05-cluster.txt`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/verification/05-cluster.txt)):
 
 ```text
-$ az rest -m get --url '/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.CognitiveServices/accounts/foundryaksaj3so?api-version=2025-04-01-preview' --query 'properties.{publicNetworkAccess:publicNetworkAccess,localAuthDisabled:disableLocalAuth,networkAcls:networkAcls,networkInjections:networkInjections}' -o json
+$ az aks command invoke -g rg-agent-aks-lab -n aks-agent-lab --query logs -o tsv --command "kubectl get nodes -L agents.ai.azure.com/sandbox-node"
+NAME                              STATUS   ROLES    AGE   VERSION   SANDBOX-NODE
+aks-sandbox-37453140-vmss000000   Ready    <none>   86m   v1.36.6   true
+aks-system-25624058-vmss000000    Ready    <none>   91m   v1.36.6   
+
+
+$ az aks command invoke -g rg-agent-aks-lab -n aks-agent-lab --query logs -o tsv --command "kubectl get pods,svc -n foundry-system"
+NAME                                                READY   STATUS    RESTARTS   AGE
+pod/foundry-activity-service-57d484b7db-v5psr       1/1     Running   0          54m
+pod/foundry-certificate-manager-56d6d89645-776dv    1/1     Running   0          54m
+pod/foundry-certificate-manager-56d6d89645-8q99w    1/1     Running   0          54m
+pod/foundry-controller-5b88bbfcb7-5nkkx             1/1     Running   0          54m
+pod/foundry-controller-5b88bbfcb7-jmw4l             1/1     Running   0          54m
+pod/foundry-egress-proxy-5bvfg                      1/1     Running   0          54m
+pod/foundry-identity-proxy-5689f9d65b-qfm2w         1/1     Running   0          54m
+pod/foundry-identity-proxy-5689f9d65b-xpvl5         1/1     Running   0          54m
+pod/foundry-node-agent-rrwh5                        2/2     Running   0          54m
+pod/foundry-router-6b99df55d9-4wdfc                 1/1     Running   0          54m
+pod/foundry-router-6b99df55d9-5tn96                 1/1     Running   0          54m
+pod/foundry-router-6b99df55d9-98djr                 1/1     Running   0          54m
+pod/foundry-system-log-collector-vrhlf              1/1     Running   0          2m45s
+pod/foundry-telemetry-controller-7b4486b9f9-kgjrh   1/1     Running   0          54m
+pod/foundry-telemetry-controller-7b4486b9f9-pcpsd   1/1     Running   0          54m
+pod/foundry-user-telemetry-6xmcc                    1/1     Running   0          2m45s
+
+NAME                                          TYPE           CLUSTER-IP    EXTERNAL-IP    PORT(S)                                   AGE
+service/foundry-activity-service              ClusterIP      10.0.42.83    <none>         8443/TCP                                  54m
+service/foundry-certificate-manager           ClusterIP      10.0.202.94   <none>         443/TCP                                   54m
+service/foundry-controller                    ClusterIP      10.0.158.54   <none>         8443/TCP                                  54m
+service/foundry-egress-proxy                  ClusterIP      10.0.121.38   <none>         23203/TCP,23201/TCP,23200/TCP,23202/TCP   54m
+service/foundry-identity-proxy                ClusterIP      10.0.158.43   <none>         8443/TCP                                  54m
+service/foundry-p-267f6b9d26ced59a23ee-otlp   ClusterIP      10.0.89.149   <none>         4317/TCP,4318/TCP                         24m
+service/foundry-router                        LoadBalancer   10.0.222.66   172.16.7.201   443:32385/TCP                             54m
+service/foundry-user-telemetry-egress-otlp    ClusterIP      10.0.152.67   <none>         4318/TCP                                  54m
+
+
+$ az aks command invoke -g rg-agent-aks-lab -n aks-agent-lab --query logs -o tsv --command "kubectl get pods -A -o custom-columns=NAMESPACE:.metadata.namespace,POD:.metadata.name,NODE:.spec.nodeName,RUNTIME:.spec.runtimeClassName | grep -E 'NAMESPACE|foundry-proj'"
+NAMESPACE                     POD                                                               NODE                              RUNTIME
+foundry-proj-aks-1091fc401e   foundry-project-c5c8b97635015e166d254990-7dd56180dcdc-5c45wgsx5   aks-sandbox-37453140-vmss000000   <none>
+foundry-proj-aks-1091fc401e   sbx-229709b22071474894ea728bc9-e71e412e2ffbafecd1fcf965d28zp8sm   aks-sandbox-37453140-vmss000000   kata-vm-isolation
+foundry-proj-aks-1091fc401e   sbx-6e033fccc3ac47d7b042e9a2aa-263a7244f73da7aac074aa181455v5qv   aks-sandbox-37453140-vmss000000   kata-vm-isolation
+foundry-proj-aks-1091fc401e   sbx-fe9dfa8331644c1294d057df22-e184c4f0f7e81baeccd17e7edebpz4t7   aks-sandbox-37453140-vmss000000   kata-vm-isolation
+```
+
+| Component | Role (from its name and the Microsoft documentation) |
+|---|---|
+| `foundry-router` | Entry point for requests, internal load balancer |
+| `foundry-controller` | Creates and manages sandbox pods |
+| `foundry-identity-proxy` | Tokens for agents |
+| `foundry-egress-proxy` | Outbound traffic of sandboxes |
+| `foundry-certificate-manager` | Certificates inside the cluster |
+| telemetry, log and node agents | Logs and traces |
+
+## 7. Identities and role assignments
+
+| Identity | Role | Scope | Why |
+|---|---|---|---|
+| `id-foundry-hosting` | Reader, Kubernetes Extension Contributor | AKS cluster | Foundry installs its extension |
+| `id-foundry-hosting` | Managed Identity Federated Identity Credential Contributor | `id-foundry-workload` | Federation with cluster service accounts |
+| `id-foundry-workload` | Storage Blob Data Contributor | `stsnapaksaj3so` | Session snapshots |
+| AKS kubelet identity | AcrPull | Registry | Nodes pull the agent image |
+| Project identity | AcrPull | Registry | Foundry reads the image |
+| `files-agent` identity | Storage Blob Data Contributor | container `agent-files` only | The agent reads and writes files |
+| AKS identity | Network Contributor | VNet | Internal load balancer |
+| Operator | Foundry User; AKS RBAC Cluster Admin | Foundry resource; cluster | Call the agent; run kubectl. In the live lab there is no Foundry User assignment on the resource: access comes from a role above the resource group |
+
+Output ([`verification/08-roles.txt`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/verification/08-roles.txt)):
+
+```text
+$ az role assignment list --all --query "[?contains(scope,'rg-agent-aks-lab')].{role:roleDefinitionName,principalType:principalType,scope:scope}" -o table | sed -E 's#/subscriptions/[^ ]*/providers/##'
+Role                                                        PrincipalType     Scope
+----------------------------------------------------------  ----------------  -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+Contributor                                                 ServicePrincipal  /subscriptions/<subscription-id>/resourceGroups/MC_rg-agent-aks-lab_aks-agent-lab_swedencentral
+Network Contributor                                         ServicePrincipal  Microsoft.Network/virtualNetworks/vnet-agent-aks
+Storage Blob Data Contributor                               User              Microsoft.Storage/storageAccounts/stagentaksaj3so
+Azure Kubernetes Service RBAC Cluster Admin                 User              Microsoft.ContainerService/managedClusters/aks-agent-lab
+AcrPull                                                     ServicePrincipal  Microsoft.ContainerRegistry/registries/acragentaksaj3so
+Kubernetes Extension Contributor                            ServicePrincipal  Microsoft.ContainerService/managedClusters/aks-agent-lab
+Managed Identity Federated Identity Credential Contributor  ServicePrincipal  Microsoft.ManagedIdentity/userAssignedIdentities/id-foundry-workload
+Reader                                                      ServicePrincipal  Microsoft.ContainerService/managedClusters/aks-agent-lab
+Storage Blob Data Contributor                               ServicePrincipal  Microsoft.Storage/storageAccounts/stsnapaksaj3so
+AcrPull                                                     ServicePrincipal  Microsoft.ContainerRegistry/registries/acragentaksaj3so
+Storage Blob Data Contributor                               ServicePrincipal  Microsoft.Storage/storageAccounts/stagentaksaj3so/blobServices/default/containers/agent-files
+```
+
+## 8. Foundry configuration
+
+- Local authentication (keys) disabled; public access limited to the operator IP; private endpoint in `pe-subnet`.
+- `networkInjections`: scenario `agent`, subnet `agent-subnet2`.
+- `agentHostingConfigurations`: `ManagedCluster`, with the cluster, the two identities and the snapshot storage.
+- API version used for the account: `2026-11-15-preview`.
+
+Microsoft documents AKS hosting and subnet injection separately. The pages read for this lab do not describe them together; this lab deployed both on one account and it worked.
+
+Output ([`verification/06-foundry.txt`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/verification/06-foundry.txt)):
+
+```text
+$ az rest -m get --url '/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.CognitiveServices/accounts/foundryk8saj3so?api-version=2026-11-15-preview' --query 'properties.{publicNetworkAccess:publicNetworkAccess,localAuthDisabled:disableLocalAuth,networkInjections:networkInjections,agentHosting:agentHostingConfigurations}' -o json
 {
+  "agentHosting": [
+    {
+      "clusterResourceId": "/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.ContainerService/managedClusters/aks-agent-lab",
+      "hostingManagementIdentityResourceId": "/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-foundry-hosting",
+      "hostingType": "ManagedCluster",
+      "name": "aks",
+      "storageAccountResourceId": "/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.Storage/storageAccounts/stsnapaksaj3so",
+      "workloadIdentityResourceId": "/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-foundry-workload"
+    }
+  ],
   "localAuthDisabled": true,
-  "networkAcls": {
-    "bypass": "AzureServices",
-    "defaultAction": "Deny",
-    "ipRules": [
-      {
-        "value": "<your-public-ip>"
-      }
-    ]
-  },
   "networkInjections": [
     {
       "scenario": "agent",
-      "subnetArmId": "/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.Network/virtualNetworks/vnet-agent-aks/subnets/agent-subnet",
+      "subnetArmId": "/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.Network/virtualNetworks/vnet-agent-aks/subnets/agent-subnet2",
       "useMicrosoftManagedNetwork": false
     }
   ],
   "publicNetworkAccess": "Enabled"
 }
 
-$ az rest -m get --url '/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.CognitiveServices/accounts/foundryaksaj3so/capabilityHosts?api-version=2025-04-01-preview' --query 'value[].{name:name,state:properties.provisioningState}' -o table
-Name                                State
-----------------------------------  ---------
-foundryaksaj3so@aml_aiagentservice  Succeeded
+$ az rest -m get --url '/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.CognitiveServices/accounts/foundryk8saj3so/projects/proj-aks/connections?api-version=2025-04-01-preview' --query 'value[].{name:name,category:properties.category,auth:properties.authType}' -o table
+Name            Category           Auth
+--------------  -----------------  ---------------
+appinsights     AppInsights        ApiKey
+acr-connection  ContainerRegistry  ManagedIdentity
 
-$ az rest -m get --url '/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.CognitiveServices/accounts/foundryaksaj3so/projects/proj-aks/capabilityHosts?api-version=2025-04-01-preview' --query 'value[].{name:name,state:properties.provisioningState,kind:properties.capabilityHostKind}' -o table
-Name         State      Kind
------------  ---------  ------
-caphostproj  Succeeded  Agents
-
-$ az rest -m get --url '/subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.CognitiveServices/accounts/foundryaksaj3so/projects/proj-aks/connections?api-version=2025-04-01-preview' --query 'value[].{name:name,category:properties.category,auth:properties.authType,target:properties.target}' -o table
-Name            Category           Auth             Target
---------------  -----------------  ---------------  ---------------------------
-acr-connection  ContainerRegistry  ManagedIdentity  acragentaksaj3so.azurecr.io
-
-$ az cognitiveservices account deployment list -g rg-agent-aks-lab -n foundryaksaj3so --query '[].{name:name,version:properties.model.version,sku:sku.name,capacity:sku.capacity}' -o table
-Name        Version     Sku             Capacity
-----------  ----------  --------------  ----------
-gpt-6-luna  2026-09-22  GlobalStandard  30
-
-$ curl -sS 'https://foundryaksaj3so.services.ai.azure.com/api/projects/proj-aks/agents/net-probe?api-version=v1' -H 'Authorization: Bearer <token>' | python3 -c 'import sys,json;v=json.load(sys.stdin)["versions"]["latest"];print(json.dumps({k:v[k] for k in ("name","version","status","definition")},indent=2))'
-{
-  "name": "net-probe",
-  "version": "1",
-  "status": "active",
-  "definition": {
-    "kind": "hosted",
-    "container_protocol_versions": [],
-    "cpu": "0.5",
-    "memory": "1Gi",
-    "environment_variables": {
-      "PYTHONNOUSERSITE": "1",
-      "TARGETS": "http://172.16.7.200,http://hello.lab.internal"
-    },
-    "container_configuration": {
-      "image": "acragentaksaj3so.azurecr.io/netprobe:v1"
-    },
-    "protocol_versions": [
-      {
-        "protocol": "responses",
-        "version": "2.0.0"
-      }
-    ]
-  }
-}
-
-$ curl -sS 'https://foundryaksaj3so.services.ai.azure.com/api/projects/proj-aks/agents/files-agent?api-version=v1' -H 'Authorization: Bearer <token>' | python3 -c 'import sys,json;v=json.load(sys.stdin)["versions"]["latest"];print(json.dumps({k:v[k] for k in ("name","version","status","definition")},indent=2))'
-{
-  "name": "files-agent",
-  "version": "1",
-  "status": "active",
-  "definition": {
-    "kind": "hosted",
-    "container_protocol_versions": [],
-    "cpu": "0.5",
-    "memory": "1Gi",
-    "environment_variables": {
-      "PYTHONNOUSERSITE": "1",
-      "AZURE_AI_MODEL_DEPLOYMENT_NAME": "gpt-6-luna",
-      "CONTAINER_URL": "https://stagentaksaj3so.blob.core.windows.net/agent-files"
-    },
-    "container_configuration": {
-      "image": "acragentaksaj3so.azurecr.io/filesagent:v1"
-    },
-    "protocol_versions": [
-      {
-        "protocol": "responses",
-        "version": "2.0.0"
-      }
-    ]
-  }
-}
+$ az cognitiveservices account deployment list -g rg-agent-aks-lab -n foundryk8saj3so --query '[].{name:name,version:properties.model.version,sku:sku.name}' -o table
+Name        Version     Sku
+----------  ----------  --------------
+gpt-6-luna  2026-09-22  GlobalStandard
 ```
 
-### Storage settings and files
+## 9. Agent code
 
-```text
-$ az storage account show -g rg-agent-aks-lab -n stagentaksaj3so --query '{publicNetworkAccess:publicNetworkAccess,defaultAction:networkRuleSet.defaultAction,ipRules:networkRuleSet.ipRules[].ipAddressOrRange,sharedKey:allowSharedKeyAccess,anonymous:allowBlobPublicAccess,tls:minimumTlsVersion}' -o json
-{
-  "anonymous": false,
-  "defaultAction": "Deny",
-  "ipRules": [
-    "<your-public-ip>"
-  ],
-  "publicNetworkAccess": "Enabled",
-  "sharedKey": false,
-  "tls": "TLS1_2"
-}
+The agent gives the model three tools: `write_file`, `read_file`, `list_files`. The loop runs the requested tool with the agent's own identity and returns the result to the model, at most 6 rounds. `list_files` also reports the storage IP, which shows that the private endpoint is used.
 
-$ az storage blob list --account-name stagentaksaj3so -c agent-files --auth-mode login --query '[].{name:name,bytes:properties.contentLength}' -o table
-Name                Bytes
-------------------  -------
-after-lockdown.txt  34
-hello.txt           27
-notes.txt           11
-```
+### agent/main.py
 
-### Role assignments
-
-```text
-$ az role assignment list --all --query "[?contains(scope,'rg-agent-aks-lab')].{role:roleDefinitionName,principalType:principalType,principalId:principalId,scope:scope}" -o table
-Role                           PrincipalType     PrincipalId                           Scope
------------------------------  ----------------  ------------------------------------  -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-Contributor                    ServicePrincipal  <aks-identity>  /subscriptions/<subscription-id>/resourceGroups/MC_rg-agent-aks-lab_aks-agent-lab_swedencentral
-Network Contributor            ServicePrincipal  <aks-identity>  /subscriptions/<subscription-id>/resourcegroups/rg-agent-aks-lab/providers/Microsoft.Network/virtualNetworks/vnet-agent-aks
-Foundry User                   User              <your-object-id>  /subscriptions/<subscription-id>/resourcegroups/rg-agent-aks-lab/providers/Microsoft.CognitiveServices/accounts/foundryaksaj3so
-AcrPull                        ServicePrincipal  <project-identity>  /subscriptions/<subscription-id>/resourcegroups/rg-agent-aks-lab/providers/Microsoft.ContainerRegistry/registries/acragentaksaj3so
-AcrPull                        ServicePrincipal  <net-probe-identity>  /subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.ContainerRegistry/registries/acragentaksaj3so
-Storage Blob Data Contributor  ServicePrincipal  <files-agent-identity>  /subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.Storage/storageAccounts/stagentaksaj3so/blobServices/default/containers/agent-files
-AcrPull                        ServicePrincipal  <files-agent-identity>  /subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.ContainerRegistry/registries/acragentaksaj3so
-Storage Blob Data Contributor  User              <your-object-id>  /subscriptions/<subscription-id>/resourceGroups/rg-agent-aks-lab/providers/Microsoft.Storage/storageAccounts/stagentaksaj3so
-```
-
-### End-to-end test through both agents
-
-```text
-> files-agent: Write a file verification.txt containing: verification run
-Created `verification.txt` containing `verification run`.
-
-tool results: [{"write_file": {"written": "verification.txt", "bytes": 16}}]
-
-> files-agent: Read verification.txt and quote it
-> verification run
-
-tool results: [{"read_file": {"name": "verification.txt", "content": "verification run"}}]
-
-> files-agent: List the files and tell me the storage IP
-Files: `after-lockdown.txt`, `hello.txt`, `notes.txt`, `verification.txt`  
-Storage IP: `172.16.1.7`
-
-tool results: [{"list_files": {"files": ["after-lockdown.txt", "hello.txt", "notes.txt", "verification.txt"], "storage_ip": "172.16.1.7"}}]
-
-> net-probe: probe
-[
- {
-  "url": "http://172.16.7.200",
-  "dns": [
-   "172.16.7.200"
-  ],
-  "tcp": "ok",
-  "source_ip": "169.254.0.2",
-  "http": 200,
-  "body": "<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\">\n<head>\n    <link rel=\"stylesheet\" type=\"text/css\" href=\"/static/default.css\">\n    <title>Welcome to Azure Container Service (AKS)</title>\n\n "
- },
- {
-  "url": "http://hello.lab.internal",
-  "dns": [
-   "172.16.7.200"
-  ],
-  "tcp": "ok",
-  "source_ip": "169.254.0.2",
-  "http": 200,
-  "body": "<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\">\n<head>\n    <link rel=\"stylesheet\" type=\"text/css\" href=\"/static/default.css\">\n    <title>Welcome to Azure Container Service (AKS)</title>\n\n "
- }
-]
-
-$ az aks command invoke -g rg-agent-aks-lab -n aks-agent-lab --command 'kubectl logs deploy/hello --since=2m | grep GET' --query logs -o tsv
-[pid: 15|app: 0|req: 5/5] 172.16.0.100 () {36 vars in 451 bytes} [Mon Dec 28 15:17:25 2026] GET / => generated 627 bytes in 0 msecs (HTTP/1.1 200) 2 headers in 80 bytes (1 switches on core 0)
-172.16.0.100 - - [28/Dec/2026:15:17:25 +0000] "GET / HTTP/1.1" 200 627 "-" "Python-urllib/3.12" "-"
-[pid: 15|app: 0|req: 6/6] 172.16.0.100 () {36 vars in 457 bytes} [Mon Dec 28 15:17:25 2026] GET / => generated 627 bytes in 0 msecs (HTTP/1.1 200) 2 headers in 80 bytes (1 switches on core 0)
-172.16.0.100 - - [28/Dec/2026:15:17:25 +0000] "GET / HTTP/1.1" 200 627 "-" "Python-urllib/3.12" "-"
-```
-
-## 21. Troubleshooting
-
-### Seen in this run
-
-| Symptom | Cause | Fix |
-|---|---|---|
-| `ERROR: The content for this response was already consumed` | Azure CLI 2.74.0 hides the real deployment error | Call the deployment `validate` REST API with `az rest` |
-| `Invalid/Bad format NetworkInjection.SubnetArmId` | Subnet ID given as a `reference()` expression | Use `resourceId(...)` for the subnet and `dependsOn` the VNet |
-| Project stays `Creating` for many minutes | Slow provisioning; it succeeded after about 15 minutes | Wait before deleting anything |
-| Probe shows `tcp: ok` but HTTP times out | AKS image could not be pulled, so no backend | Use an image that exists; check `kubectl get pods` |
-| `run.sh` continues although the AKS rollout failed | `az aks command invoke` does not return the inner exit code to the script | Read the command output |
-
-### Other things to check
-
-| Symptom | Check |
-|---|---|
-| `403` from Storage | Role on the container for the **agent** identity; allow a few minutes for propagation |
-| Storage resolves to a public IP | Private DNS zone linked to the VNet; private endpoint DNS zone group |
-| Agent version `failed` or stuck in `creating` | Capability hosts `Succeeded`; `AcrPull` roles; subnet delegation |
-| `429 subnet_exhausted` | Agent subnet is too small for the number of sessions |
-| `403` when calling the agent | Your IP on the Foundry account; `Foundry User` role |
-
-## 22. Cost and cleanup
-
-Resources bill while they exist, mainly the AKS node and its disk, the load balancer, the two private endpoints and the registry. Storage and model usage are billed by consumption. Check current prices for the region.
-
-To stop AKS compute only:
-
-```bash
-az aks stop -g rg-agent-aks-lab -n aks-agent-lab
-```
-
-To delete the whole lab (irreversible, includes the stored files):
-
-```bash
-az cognitiveservices account delete -g rg-agent-aks-lab -n foundryaksaj3so
-az cognitiveservices account purge -g rg-agent-aks-lab -n foundryaksaj3so -l swedencentral
-az group delete -n rg-agent-aks-lab
-```
-
-Deleting the account first helps release the delegated subnet. The service association link can take some time to disappear.
-
-## 23. Limits and next steps
-
-Not tested:
-
-- NSG, route table or Azure Firewall on the agent subnet
-- Private container registry, private AKS cluster, VNet peering, on-premises or custom DNS
-- Whether model calls from the agent use the private endpoint (the DNS zones are in place, but traffic was not captured)
-- Load, concurrency, several users
-
-Before production:
-
-- Disable public access on Storage, the registry (needs Premium) and the AKS API server
-- Add an NSG and, if egress must be controlled, a firewall
-- Pin `azure-storage-blob` in `uv.lock`; remove `debugpy`
-- Restrict file names and sizes; the model can currently overwrite any file in the container
-- Separate users' files; all callers share one container
-- Remove the raw tool results from answers; group model and storage calls under one trace (use asyncio.to_thread)
-- Add conversation history if needed (each request is independent)
-
-## 24. Source code
-
-Every file used. Lock files are not printed here: [`agent-storage/uv.lock`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/agent-storage/uv.lock), [`agent/uv.lock`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/agent/uv.lock).
-
-### main.bicep
-
-Source: [`main.bicep`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/main.bicep)
-
-````bicep
-param location string = resourceGroup().location
-param suffix string = substring(uniqueString(resourceGroup().id), 0, 5)
-param myIp string
-param myObjectId string
-
-var accountName = 'foundryaks${suffix}'
-var acrName = 'acragentaks${suffix}'
-
-resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
-  name: 'vnet-agent-aks'
-  location: location
-  properties: {
-    addressSpace: { addressPrefixes: [ '172.16.0.0/16' ] }
-    subnets: [
-      { name: 'agent-subnet', properties: { addressPrefix: '172.16.0.0/24', delegations: [ { name: 'apps', properties: { serviceName: 'Microsoft.App/environments' } } ] } }
-      { name: 'pe-subnet', properties: { addressPrefix: '172.16.1.0/24' } }
-      { name: 'aks-subnet', properties: { addressPrefix: '172.16.4.0/22' } }
-    ]
-  }
-}
-
-#disable-next-line BCP081
-resource account 'Microsoft.CognitiveServices/accounts@2025-04-01-preview' = {
-  name: accountName
-  location: location
-  kind: 'AIServices'
-  sku: { name: 'S0' }
-  identity: { type: 'SystemAssigned' }
-  dependsOn: [ vnet ]
-  properties: {
-    allowProjectManagement: true
-    customSubDomainName: accountName
-    disableLocalAuth: true
-    publicNetworkAccess: 'Enabled'
-    networkAcls: { defaultAction: 'Deny', ipRules: [ { value: myIp } ], bypass: 'AzureServices' }
-    networkInjections: [ { scenario: 'agent', subnetArmId: resourceId('Microsoft.Network/virtualNetworks/subnets', 'vnet-agent-aks', 'agent-subnet'), useMicrosoftManagedNetwork: false } ]
-  }
-}
-
-#disable-next-line BCP081
-resource project 'Microsoft.CognitiveServices/accounts/projects@2025-04-01-preview' = {
-  parent: account
-  name: 'proj-aks'
-  location: location
-  identity: { type: 'SystemAssigned' }
-  properties: { displayName: 'proj-aks' }
-}
-
-var zoneNames = [ 'privatelink.cognitiveservices.azure.com', 'privatelink.openai.azure.com', 'privatelink.services.ai.azure.com' ]
-resource zones 'Microsoft.Network/privateDnsZones@2020-06-01' = [for z in zoneNames: { name: z, location: 'global' }]
-resource links 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01' = [for (z, i) in zoneNames: {
-  parent: zones[i]
-  name: 'link'
-  location: 'global'
-  properties: { virtualNetwork: { id: vnet.id }, registrationEnabled: false }
-}]
-resource pe 'Microsoft.Network/privateEndpoints@2024-05-01' = {
-  name: 'pe-${accountName}'
-  location: location
-  properties: {
-    subnet: { id: vnet.properties.subnets[1].id }
-    privateLinkServiceConnections: [ { name: 'account', properties: { privateLinkServiceId: account.id, groupIds: [ 'account' ] } } ]
-  }
-  dependsOn: [ project ]
-}
-resource peDns 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2024-05-01' = {
-  parent: pe
-  name: 'default'
-  properties: { privateDnsZoneConfigs: [for (z, i) in zoneNames: { name: replace(z, '.', '-'), properties: { privateDnsZoneId: zones[i].id } }] }
-  dependsOn: [ links ]
-}
-
-// private name for the AKS internal load balancer
-resource labZone 'Microsoft.Network/privateDnsZones@2020-06-01' = { name: 'lab.internal', location: 'global' }
-resource labLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01' = {
-  parent: labZone
-  name: 'link'
-  location: 'global'
-  properties: { virtualNetwork: { id: vnet.id }, registrationEnabled: false }
-}
-resource helloA 'Microsoft.Network/privateDnsZones/A@2020-06-01' = {
-  parent: labZone
-  name: 'hello'
-  properties: { ttl: 60, aRecords: [ { ipv4Address: '172.16.7.200' } ] }
-}
-
-resource acr 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
-  name: acrName
-  location: location
-  sku: { name: 'Basic' }
-}
-
-resource aks 'Microsoft.ContainerService/managedClusters@2024-09-01' = {
-  name: 'aks-agent-lab'
-  location: location
-  identity: { type: 'SystemAssigned' }
-  properties: {
-    dnsPrefix: 'aks-agent-${suffix}'
-    agentPoolProfiles: [ { name: 'sys', mode: 'System', count: 1, vmSize: 'Standard_B2s_v2', osType: 'Linux', vnetSubnetID: vnet.properties.subnets[2].id } ]
-    networkProfile: { networkPlugin: 'azure', networkPluginMode: 'overlay', podCidr: '10.244.0.0/16', serviceCidr: '10.0.0.0/16', dnsServiceIP: '10.0.0.10' }
-  }
-}
-
-var roles = {
-  netContributor: '4d97b98b-1d4f-4787-a291-c67834d212e7'
-  acrPull: '7f951dda-4ed3-4680-a7ca-43fe172d538d'
-  foundryUser: '53ca6127-db72-4b80-b1b0-d745d6d5456d'
-}
-resource aksNet 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  scope: vnet
-  name: guid(vnet.id, aks.id, roles.netContributor)
-  properties: { principalId: aks.identity.principalId, principalType: 'ServicePrincipal', roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.netContributor) }
-}
-resource projPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  scope: acr
-  name: guid(acr.id, project.id, roles.acrPull)
-  properties: { principalId: project.identity.principalId, principalType: 'ServicePrincipal', roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.acrPull) }
-}
-resource me 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  scope: account
-  name: guid(account.id, myObjectId, roles.foundryUser)
-  properties: { principalId: myObjectId, principalType: 'User', roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.foundryUser) }
-}
-
-output accountName string = accountName
-output acrName string = acrName
-output projectPrincipalId string = project.identity.principalId
-````
-
-
-### storage.bicep
-
-Source: [`storage.bicep`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/storage.bicep)
-
-````bicep
-param location string = resourceGroup().location
-param accountName string
-param suffix string = substring(uniqueString(resourceGroup().id), 0, 5)
-param modelName string = 'gpt-6-luna'
-param modelVersion string = '2026-09-22'
-
-var stName = 'stagentaks${suffix}'
-
-resource st 'Microsoft.Storage/storageAccounts@2023-05-01' = {
-  name: stName
-  location: location
-  kind: 'StorageV2'
-  sku: { name: 'Standard_LRS' }
-  properties: { publicNetworkAccess: 'Disabled', allowSharedKeyAccess: false, allowBlobPublicAccess: false, minimumTlsVersion: 'TLS1_2' }
-}
-resource blob 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = { parent: st, name: 'default' }
-resource container 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = { parent: blob, name: 'agent-files' }
-
-resource zone 'Microsoft.Network/privateDnsZones@2020-06-01' = { name: 'privatelink.blob.${environment().suffixes.storage}', location: 'global' }
-resource link 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01' = {
-  parent: zone
-  name: 'link'
-  location: 'global'
-  properties: { virtualNetwork: { id: resourceId('Microsoft.Network/virtualNetworks', 'vnet-agent-aks') }, registrationEnabled: false }
-}
-resource pe 'Microsoft.Network/privateEndpoints@2024-05-01' = {
-  name: 'pe-${stName}'
-  location: location
-  properties: {
-    subnet: { id: resourceId('Microsoft.Network/virtualNetworks/subnets', 'vnet-agent-aks', 'pe-subnet') }
-    privateLinkServiceConnections: [ { name: 'blob', properties: { privateLinkServiceId: st.id, groupIds: [ 'blob' ] } } ]
-  }
-}
-resource dns 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2024-05-01' = {
-  parent: pe
-  name: 'default'
-  properties: { privateDnsZoneConfigs: [ { name: 'blob', properties: { privateDnsZoneId: zone.id } } ] }
-  dependsOn: [ link ]
-}
-
-#disable-next-line BCP081
-resource account 'Microsoft.CognitiveServices/accounts@2025-04-01-preview' existing = { name: accountName }
-#disable-next-line BCP081
-resource model 'Microsoft.CognitiveServices/accounts/deployments@2025-04-01-preview' = {
-  parent: account
-  name: modelName
-  sku: { name: 'GlobalStandard', capacity: 30 }
-  properties: { model: { name: modelName, format: 'OpenAI', version: modelVersion } }
-}
-
-output containerUrl string = '${st.properties.primaryEndpoints.blob}agent-files'
-output containerId string = container.id
-output modelName string = model.name
-````
-
-
-### run.sh
-
-Source: [`run.sh`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/run.sh)
-
-````bash
-#!/usr/bin/env bash
-# Run after main.bicep: capability host, image, AKS app, hosted agent, invoke.
-set -euo pipefail
-cd "$(dirname "$0")"
-RG=rg-agent-aks-lab; PROJECT=proj-aks
-ACCOUNT=$(az deployment group show -g $RG -n lab --query properties.outputs.accountName.value -o tsv)
-ACR=$(az deployment group show -g $RG -n lab --query properties.outputs.acrName.value -o tsv)
-PPID_=$(az deployment group show -g $RG -n lab --query properties.outputs.projectPrincipalId.value -o tsv)
-ACR_ID=$(az acr show -n $ACR --query id -o tsv)
-ARM=https://management.azure.com/subscriptions/$(az account show --query id -o tsv)/resourceGroups/$RG/providers/Microsoft.CognitiveServices/accounts/$ACCOUNT
-API=api-version=2025-04-01-preview
-
-az rest -m put --url "$ARM/projects/$PROJECT/capabilityHosts/caphostproj?$API" --body '{"properties":{"capabilityHostKind":"Agents"}}' -o none
-for i in $(seq 1 60); do
-  S=$(az rest -m get --url "$ARM/projects/$PROJECT/capabilityHosts/caphostproj?$API" --query properties.provisioningState -o tsv)
-  echo "capability host: $S"; [ "$S" = Succeeded ] && break; [ "$S" = Failed ] && exit 1; sleep 15; done
-
-az rest -m put --url "$ARM/projects/$PROJECT/connections/acr-connection?$API" -o none --body "{\"properties\":{\"category\":\"ContainerRegistry\",\"target\":\"$ACR.azurecr.io\",\"authType\":\"ManagedIdentity\",\"isSharedToAll\":true,\"metadata\":{\"ResourceId\":\"$ACR_ID\"},\"credentials\":{\"clientId\":\"$PPID_\",\"resourceId\":\"$ACR_ID\"}}}"
-
-az acr build -r $ACR -t netprobe:v1 --platform linux/amd64 ./agent --no-logs -o none
-az aks command invoke -g $RG -n aks-agent-lab --command "kubectl apply -f app.yaml && kubectl rollout status deploy/hello --timeout=180s && sleep 60 && kubectl get svc hello-internal" --file k8s/app.yaml
-
-BASE="https://$ACCOUNT.services.ai.azure.com/api/projects/$PROJECT"
-TOKEN=$(az account get-access-token --resource https://ai.azure.com --query accessToken -o tsv)
-AUTH="Authorization: Bearer $TOKEN"
-CREATE=$(curl -sS -X POST "$BASE/agents?api-version=v1" -H "$AUTH" -H "Content-Type: application/json" -d "{\"name\":\"net-probe\",\"definition\":{\"kind\":\"hosted\",\"container_configuration\":{\"image\":\"$ACR.azurecr.io/netprobe:v1\"},\"cpu\":\"0.5\",\"memory\":\"1Gi\",\"protocol_versions\":[{\"protocol\":\"responses\",\"version\":\"2.0.0\"}],\"environment_variables\":{\"PYTHONNOUSERSITE\":\"1\",\"TARGETS\":\"http://172.16.7.200,http://hello.lab.internal\"}}}")
-echo "$CREATE" | head -c 1500; echo
-AGENT_PID=$(echo "$CREATE" | python3 -c 'import sys,json;d=json.load(sys.stdin);print((d.get("instance_identity") or d["versions"]["latest"]["instance_identity"])["principal_id"])')
-az role assignment create --assignee-object-id "$AGENT_PID" --assignee-principal-type ServicePrincipal --role AcrPull --scope "$ACR_ID" -o none
-for i in $(seq 1 60); do
-  V=$(curl -sS "$BASE/agents/net-probe/versions/1?api-version=v1" -H "$AUTH")
-  S=$(echo "$V" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("status"))')
-  echo "agent: $S"; [ "$S" = active ] && break; [ "$S" = failed ] && { echo "$V"; exit 1; }; sleep 15; done
-
-curl -sS -X POST "$BASE/agents/net-probe/endpoint/protocols/openai/responses?api-version=v1" -H "$AUTH" -H "Content-Type: application/json" -d '{"input":"probe"}'; echo
-az aks command invoke -g $RG -n aks-agent-lab --command "kubectl logs deploy/hello --tail=20"
-````
-
-
-### storage.sh
-
-Source: [`storage.sh`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/storage.sh)
-
-````bash
-#!/usr/bin/env bash
-# Run after run.sh: private storage, storage agent version, write/read test.
-set -euo pipefail
-cd "$(dirname "$0")"
-RG=rg-agent-aks-lab; PROJECT=proj-aks
-ACCOUNT=$(az deployment group show -g $RG -n lab --query properties.outputs.accountName.value -o tsv)
-ACR=$(az deployment group show -g $RG -n lab --query properties.outputs.acrName.value -o tsv)
-az deployment group create -g $RG -n storage -f storage.bicep -p accountName=$ACCOUNT -o none
-out() { az deployment group show -g $RG -n storage --query properties.outputs.$1.value -o tsv; }
-URL=$(out containerUrl); SCOPE=$(out containerId); MODEL=$(out modelName)
-
-az acr build -r $ACR -t filesagent:v1 --platform linux/amd64 ./agent-storage --no-logs -o none
-
-BASE="https://$ACCOUNT.services.ai.azure.com/api/projects/$PROJECT"
-AUTH="Authorization: Bearer $(az account get-access-token --resource https://ai.azure.com --query accessToken -o tsv)"
-CREATE=$(curl -sS -X POST "$BASE/agents?api-version=v1" -H "$AUTH" -H "Content-Type: application/json" -d "{\"name\":\"files-agent\",\"definition\":{\"kind\":\"hosted\",\"container_configuration\":{\"image\":\"$ACR.azurecr.io/filesagent:v1\"},\"cpu\":\"0.5\",\"memory\":\"1Gi\",\"protocol_versions\":[{\"protocol\":\"responses\",\"version\":\"2.0.0\"}],\"environment_variables\":{\"PYTHONNOUSERSITE\":\"1\",\"AZURE_AI_MODEL_DEPLOYMENT_NAME\":\"$MODEL\",\"CONTAINER_URL\":\"$URL\"}}}")
-echo "$CREATE" | head -c 1500; echo
-AGENT_PID=$(echo "$CREATE" | python3 -c 'import sys,json;d=json.load(sys.stdin);print((d.get("instance_identity") or d["versions"]["latest"]["instance_identity"])["principal_id"])')
-az role assignment create --assignee-object-id "$AGENT_PID" --assignee-principal-type ServicePrincipal --role "Storage Blob Data Contributor" --scope "$SCOPE" -o none
-az role assignment create --assignee-object-id "$AGENT_PID" --assignee-principal-type ServicePrincipal --role AcrPull --scope "$(az acr show -n $ACR --query id -o tsv)" -o none
-for i in $(seq 1 60); do
-  V=$(curl -sS "$BASE/agents/files-agent/versions/1?api-version=v1" -H "$AUTH")
-  S=$(echo "$V" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("status"))')
-  echo "agent: $S"; [ "$S" = active ] && break; [ "$S" = failed ] && { echo "$V"; exit 1; }; sleep 15; done
-sleep 90  # role propagation
-for Q in "Write a file hello.txt containing: written by the hosted agent" "Read hello.txt and quote it" "List the files and tell me the storage IP"; do
-  echo "== $Q"
-  curl -sS -X POST "$BASE/agents/files-agent/endpoint/protocols/openai/responses?api-version=v1" -H "$AUTH" -H "Content-Type: application/json" -d "{\"input\":\"$Q\"}"; echo
-done
-````
-
-
-### agent-storage/main.py
-
-Source: [`agent-storage/main.py`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/agent-storage/main.py)
+Source: [`agent/main.py`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/agent/main.py)
 
 ````python
 """Hosted agent that writes, reads and lists blobs in a private storage account with its own identity."""
@@ -1579,10 +452,9 @@ async def handler(request: CreateResponse, context: ResponseContext, _cancel: as
 app.run()
 ````
 
+### agent/Dockerfile
 
-### agent-storage/Dockerfile
-
-Source: [`agent-storage/Dockerfile`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/agent-storage/Dockerfile)
+Source: [`agent/Dockerfile`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/agent/Dockerfile)
 
 ````dockerfile
 FROM ghcr.io/astral-sh/uv:0.11.7 AS uv
@@ -1617,126 +489,6 @@ RUN PYTHONDONTWRITEBYTECODE= .venv/bin/python -m compileall -q $(.venv/bin/pytho
 CMD ["/app/user_agent/.venv/bin/python", "main.py"]
 ````
 
-
-### agent-storage/pyproject.toml
-
-Source: [`agent-storage/pyproject.toml`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/agent-storage/pyproject.toml)
-
-````toml
-[project]
-name = "hello-world-python-responses"
-version = "0.1.0"
-description = "A Microsoft Foundry hosted agent using the Responses protocol."
-requires-python = ">=3.12"
-dependencies = [
-    "azure-ai-agentserver-responses==2.1.0",
-    "azure-ai-projects==2.0.1",
-    "azure-identity==1.25.3",
-    "debugpy",
-    # azure-ai-projects imports httpx directly, while OpenAI 3 uses httpx2.
-    "httpx<1",
-    "openai<3",
-]
-````
-
-
-### agent-storage/uv.toml
-
-Source: [`agent-storage/uv.toml`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/agent-storage/uv.toml)
-
-````toml
-system-certs = true
-````
-
-
-### agent/main.py
-
-Source: [`agent/main.py`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/agent/main.py)
-
-````python
-"""Network probe hosted agent: DNS, TCP and HTTP from inside the injected subnet. No model involved."""
-import asyncio
-import json
-import os
-import socket
-import urllib.request
-from urllib.parse import urlparse
-
-from azure.ai.agentserver.responses import (
-    CreateResponse, ResponseContext, ResponsesAgentServerHost, ResponsesServerOptions, TextResponse,
-)
-
-TARGETS = [t for t in os.environ.get("TARGETS", "").split(",") if t]
-
-
-def _probe(url: str) -> dict:
-    u = urlparse(url)
-    port = u.port or (443 if u.scheme == "https" else 80)
-    out = {"url": url}
-    try:
-        out["dns"] = sorted({a[4][0] for a in socket.getaddrinfo(u.hostname, port, socket.AF_INET)})
-        with socket.create_connection((u.hostname, port), timeout=5) as s:
-            out["tcp"] = "ok"
-            out["source_ip"] = s.getsockname()[0]
-        with urllib.request.urlopen(url, timeout=10) as r:
-            out["http"] = r.status
-            out["body"] = r.read(200).decode("utf-8", "replace")
-    except Exception as exc:  # reported to the caller: this is the test result
-        out["error"] = f"{type(exc).__name__}: {exc}"
-    return out
-
-
-app = ResponsesAgentServerHost(options=ResponsesServerOptions())
-
-
-@app.response_handler
-async def handler(request: CreateResponse, context: ResponseContext, _cancel: asyncio.Event):
-    loop = asyncio.get_running_loop()
-    results = [await loop.run_in_executor(None, _probe, t) for t in TARGETS]
-    return TextResponse(context, request, text=json.dumps(results, indent=1))
-
-
-app.run()
-````
-
-
-### agent/Dockerfile
-
-Source: [`agent/Dockerfile`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/agent/Dockerfile)
-
-````dockerfile
-FROM ghcr.io/astral-sh/uv:0.11.7 AS uv
-FROM python:3.12-slim
-
-ENV PYTHONNOUSERSITE=1
-
-COPY --from=uv /uv /uvx /bin/
-
-WORKDIR /app/user_agent
-COPY pyproject.toml uv.lock uv.toml ./
-RUN uv sync --frozen --no-dev --no-install-project
-
-COPY . .
-
-EXPOSE 8088
-
-# Precompile Python bytecode at build time so cold starts don't pay for it.
-# These base images ship almost none of the standard library precompiled
-# (~2% of stdlib .py files, on both Debian-slim and Azure Linux), so without
-# this every new container recompiles hundreds of stdlib modules on first
-# import. Dependencies are best-effort (`|| true`) so a stray unparsable file
-# vendored by a third-party package can't fail the build; application code is
-# compiled strictly so a syntax error surfaces at build time rather than at
-# container start.
-# PYTHONDONTWRITEBYTECODE is cleared for these commands only: it blocks
-# bytecode *writes*, not *reads*, so images that set it still benefit.
-RUN PYTHONDONTWRITEBYTECODE= .venv/bin/python -m compileall -q $(.venv/bin/python -c "import sysconfig as s; print(s.get_paths()['stdlib'], s.get_paths()['purelib'])") || true; \
-    PYTHONDONTWRITEBYTECODE= .venv/bin/python -m compileall -q -x '[.]venv' .
-
-CMD ["/app/user_agent/.venv/bin/python", "main.py"]
-````
-
-
 ### agent/pyproject.toml
 
 Source: [`agent/pyproject.toml`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/agent/pyproject.toml)
@@ -1758,59 +510,138 @@ dependencies = [
 ]
 ````
 
+## 10. Deployment
 
-### agent/uv.toml
+Prerequisites: Azure CLI, Owner (or Contributor plus RBAC Administrator) on the subscription, and at least 14 free vCPUs in the region for the two nodes (more during upgrades).
 
-Source: [`agent/uv.toml`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/agent/uv.toml)
+```bash
+RG=rg-agent-aks-lab
+az group create -n $RG -l swedencentral
+az provider register -n Microsoft.KubernetesConfiguration --wait
+MYIP=$(curl -s https://api.ipify.org); ME=$(az ad signed-in-user show --query id -o tsv)
+az deployment group create -g $RG -f infra/base.bicep    -p myIp=$MYIP myObjectId=$ME
+az deployment group create -g $RG -f infra/foundry.bicep -p myIp=$MYIP myObjectId=$ME
+scripts/deploy.sh
+scripts/test.sh
+```
 
-````toml
-system-certs = true
-````
+**How far these files are tested.** The live environment was first built for Microsoft-managed hosting, then the cluster was upgraded in place and the AKS-bound Foundry resource added. `base.bicep` describes the resulting state. Both templates were compared with the live resources using `az deployment group what-if`, but they have **not** been deployed into an empty resource group. `deploy.sh` runs the same commands that created the live agent, but was not run again in this form.
 
+### infra/base.bicep
 
-### k8s/app.yaml
-
-Source: [`k8s/app.yaml`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/k8s/app.yaml)
-
-````yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata: {name: hello}
-spec:
-  replicas: 1
-  selector: {matchLabels: {app: hello}}
-  template:
-    metadata: {labels: {app: hello}}
-    spec:
-      containers:
-        - name: nginx
-          image: mcr.microsoft.com/azuredocs/aks-helloworld:v1
-          ports: [{containerPort: 80}]
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: hello-internal
-  annotations:
-    service.beta.kubernetes.io/azure-load-balancer-internal: "true"
-    service.beta.kubernetes.io/azure-load-balancer-ipv4: "172.16.7.200"
-spec:
-  type: LoadBalancer
-  externalTrafficPolicy: Local   # keeps the caller's source IP in the nginx log
-  selector: {app: hello}
-  ports: [{port: 80, targetPort: 80}]
-````
-
-
-### tracing.bicep
-
-Source: [`tracing.bicep`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/tracing.bicep)
+Source: [`infra/base.bicep`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/infra/base.bicep)
 
 ````bicep
-// Application Insights connected to the project, so agent traces show in the Foundry portal.
+// Everything the Foundry resource needs before it is created: network, AKS, registry,
+// file storage, private DNS zones and monitoring. Deploy this first, then foundry.bicep.
 param location string = resourceGroup().location
-param accountName string
-param projectName string = 'proj-aks'
+param suffix string = substring(uniqueString(resourceGroup().id), 0, 5)
+@description('Object ID of the person who runs kubectl against the cluster.')
+param myObjectId string
+param myIp string
+
+var storageName = 'stagentaks${suffix}'
+var zoneNames = [
+  'privatelink.cognitiveservices.azure.com'
+  'privatelink.openai.azure.com'
+  'privatelink.services.ai.azure.com'
+  'privatelink.blob.${environment().suffixes.storage}'
+]
+
+resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
+  name: 'vnet-agent-aks'
+  location: location
+  properties: {
+    addressSpace: { addressPrefixes: [ '172.16.0.0/16' ] }
+    subnets: [
+      { name: 'agent-subnet2', properties: { addressPrefix: '172.16.2.0/24', delegations: [ { name: 'apps', properties: { serviceName: 'Microsoft.App/environments' } } ] } }
+      { name: 'pe-subnet', properties: { addressPrefix: '172.16.1.0/24' } }
+      { name: 'aks-subnet', properties: { addressPrefix: '172.16.4.0/22' } }
+    ]
+  }
+}
+
+resource zones 'Microsoft.Network/privateDnsZones@2020-06-01' = [for z in zoneNames: { name: z, location: 'global' }]
+resource links 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01' = [for (z, i) in zoneNames: {
+  parent: zones[i]
+  name: 'link'
+  location: 'global'
+  properties: { virtualNetwork: { id: vnet.id }, registrationEnabled: false }
+}]
+
+resource acr 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
+  name: 'acragentaks${suffix}'
+  location: location
+  sku: { name: 'Basic' }
+}
+
+resource aks 'Microsoft.ContainerService/managedClusters@2025-10-01' = {
+  name: 'aks-agent-lab'
+  location: location
+  identity: { type: 'SystemAssigned' }
+  properties: {
+    dnsPrefix: 'aks-agent-${suffix}'
+    enableRBAC: true
+    aadProfile: { managed: true, enableAzureRBAC: true }
+    oidcIssuerProfile: { enabled: true }
+    securityProfile: { workloadIdentity: { enabled: true } }
+    networkProfile: { networkPlugin: 'azure', networkPluginMode: 'overlay', networkPolicy: 'azure', podCidr: '10.244.0.0/16', serviceCidr: '10.0.0.0/16', dnsServiceIP: '10.0.0.10' }
+    agentPoolProfiles: [
+      {
+        name: 'system'
+        mode: 'System'
+        count: 1
+        vmSize: 'Standard_D4ds_v5'
+        osType: 'Linux'
+        osSKU: 'AzureLinux'
+        vnetSubnetID: vnet.properties.subnets[2].id
+      }
+      {
+        // agent sessions run here, each in its own Kata VM
+        name: 'sandbox'
+        mode: 'User'
+        count: 1
+        vmSize: 'Standard_D8as_v5'
+        osType: 'Linux'
+        osSKU: 'AzureLinux'
+        workloadRuntime: 'KataVmIsolation'
+        nodeLabels: { 'agents.ai.azure.com/sandbox-node': 'true' }
+        vnetSubnetID: vnet.properties.subnets[2].id
+      }
+    ]
+  }
+}
+
+resource st 'Microsoft.Storage/storageAccounts@2023-05-01' = {
+  name: storageName
+  location: location
+  kind: 'StorageV2'
+  sku: { name: 'Standard_LRS' }
+  properties: {
+    publicNetworkAccess: 'Enabled'
+    networkAcls: { defaultAction: 'Deny', ipRules: [ { value: myIp, action: 'Allow' } ] }
+    allowSharedKeyAccess: false
+    allowBlobPublicAccess: false
+    minimumTlsVersion: 'TLS1_2'
+  }
+}
+resource blob 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = { parent: st, name: 'default' }
+resource container 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = { parent: blob, name: 'agent-files' }
+
+resource stPe 'Microsoft.Network/privateEndpoints@2024-05-01' = {
+  name: 'pe-${storageName}'
+  location: location
+  properties: {
+    subnet: { id: vnet.properties.subnets[1].id }
+    privateLinkServiceConnections: [ { name: 'blob', properties: { privateLinkServiceId: st.id, groupIds: [ 'blob' ] } } ]
+  }
+}
+resource stDns 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2024-05-01' = {
+  parent: stPe
+  name: 'default'
+  properties: { privateDnsZoneConfigs: [ { name: 'blob', properties: { privateDnsZoneId: zones[3].id } } ] }
+  dependsOn: [ links ]
+}
 
 resource law 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
   name: 'law-agent-lab'
@@ -1823,12 +654,161 @@ resource appi 'Microsoft.Insights/components@2020-02-02' = {
   kind: 'web'
   properties: { Application_Type: 'web', WorkspaceResourceId: law.id }
 }
+
+var netContributor = '4d97b98b-1d4f-4787-a291-c67834d212e7'
+var aksClusterAdmin = 'b1ff04bb-8a4e-4dc4-8eb5-8693973ce19b'
+// lets AKS create the internal load balancer in the VNet
+resource aksNet 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: vnet
+  name: guid(vnet.id, aks.id, netContributor)
+  properties: { principalId: aks.identity.principalId, principalType: 'ServicePrincipal', roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', netContributor) }
+}
+resource meAks 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: aks
+  name: guid(aks.id, myObjectId, aksClusterAdmin)
+  properties: { principalId: myObjectId, principalType: 'User', roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', aksClusterAdmin) }
+}
+````
+
+### infra/foundry.bicep
+
+Source: [`infra/foundry.bicep`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/infra/foundry.bicep)
+
+````bicep
+// Foundry resource whose hosted agents run on your own AKS cluster, with subnet injection.
+// Needs base.bicep first. The AKS binding can only be set when the account is created.
+param location string = resourceGroup().location
+param suffix string = substring(uniqueString(resourceGroup().id), 0, 5)
+param myIp string
+@description('Object ID of the person who calls the agent.')
+param myObjectId string
+
+var accountName = 'foundryk8s${suffix}'
+var vnetId = resourceId('Microsoft.Network/virtualNetworks', 'vnet-agent-aks')
+var peSubnetId = '${vnetId}/subnets/pe-subnet'
+var roles = {
+  reader: 'acdd72a7-3385-48ef-bd42-f606fba81ae7'
+  extensionContributor: '85cb6faf-e071-4c9b-8136-154b5a04f717'
+  ficContributor: '7e559ce2-48d7-4b27-9128-fa1b247f1308'
+  blobContributor: 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
+  acrPull: '7f951dda-4ed3-4680-a7ca-43fe172d538d'
+  foundryUser: '53ca6127-db72-4b80-b1b0-d745d6d5456d'
+}
+
+resource aks 'Microsoft.ContainerService/managedClusters@2024-09-01' existing = { name: 'aks-agent-lab' }
+resource acr 'Microsoft.ContainerRegistry/registries@2023-07-01' existing = { name: 'acragentaks${suffix}' }
+
+resource hostingId 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = { name: 'id-foundry-hosting', location: location }
+resource workloadId 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = { name: 'id-foundry-workload', location: location }
+
+// Dedicated account for agent session snapshots, private endpoint only
+resource snap 'Microsoft.Storage/storageAccounts@2023-05-01' = {
+  name: 'stsnapaks${suffix}'
+  location: location
+  kind: 'StorageV2'
+  sku: { name: 'Standard_LRS' }
+  properties: { accessTier: 'Hot', publicNetworkAccess: 'Disabled', allowSharedKeyAccess: false, allowBlobPublicAccess: false, supportsHttpsTrafficOnly: true, minimumTlsVersion: 'TLS1_2', isHnsEnabled: false }
+}
+resource snapPe 'Microsoft.Network/privateEndpoints@2024-05-01' = {
+  name: 'pe-${snap.name}'
+  location: location
+  properties: {
+    subnet: { id: peSubnetId }
+    privateLinkServiceConnections: [ { name: 'blob', properties: { privateLinkServiceId: snap.id, groupIds: [ 'blob' ] } } ]
+  }
+}
+resource snapDns 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2024-05-01' = {
+  parent: snapPe
+  name: 'default'
+  properties: { privateDnsZoneConfigs: [ { name: 'blob', properties: { privateDnsZoneId: resourceId('Microsoft.Network/privateDnsZones', 'privatelink.blob.${environment().suffixes.storage}') } } ] }
+}
+
+resource r1 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: aks
+  name: guid(aks.id, hostingId.id, roles.reader)
+  properties: { principalId: hostingId.properties.principalId, principalType: 'ServicePrincipal', roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.reader) }
+}
+resource r2 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: aks
+  name: guid(aks.id, hostingId.id, roles.extensionContributor)
+  properties: { principalId: hostingId.properties.principalId, principalType: 'ServicePrincipal', roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.extensionContributor) }
+}
+resource r3 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: workloadId
+  name: guid(workloadId.id, hostingId.id, roles.ficContributor)
+  properties: { principalId: hostingId.properties.principalId, principalType: 'ServicePrincipal', roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.ficContributor) }
+}
+resource r4 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: snap
+  name: guid(snap.id, workloadId.id, roles.blobContributor)
+  properties: { principalId: workloadId.properties.principalId, principalType: 'ServicePrincipal', roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.blobContributor) }
+}
+resource r5 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: acr
+  name: guid(acr.id, aks.id, 'kubelet', roles.acrPull)
+  properties: { principalId: aks.properties.identityProfile.kubeletidentity.objectId, principalType: 'ServicePrincipal', roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.acrPull) }
+}
+
 #disable-next-line BCP081
-resource account 'Microsoft.CognitiveServices/accounts@2025-04-01-preview' existing = { name: accountName }
+resource account 'Microsoft.CognitiveServices/accounts@2026-11-15-preview' = {
+  name: accountName
+  location: location
+  kind: 'AIServices'
+  sku: { name: 'S0' }
+  identity: { type: 'SystemAssigned, UserAssigned', userAssignedIdentities: { '${hostingId.id}': {} } }
+  properties: {
+    allowProjectManagement: true
+    customSubDomainName: accountName
+    disableLocalAuth: true
+    publicNetworkAccess: 'Enabled'
+    networkAcls: { defaultAction: 'Deny', ipRules: [ { value: myIp } ], bypass: 'AzureServices' }
+    networkInjections: [ { scenario: 'agent', subnetArmId: '${vnetId}/subnets/agent-subnet2', useMicrosoftManagedNetwork: false } ]
+    agentHostingConfigurations: [ {
+      name: 'aks'
+      hostingType: 'ManagedCluster'
+      clusterResourceId: aks.id
+      hostingManagementIdentityResourceId: hostingId.id
+      storageAccountResourceId: snap.id
+      workloadIdentityResourceId: workloadId.id
+    } ]
+  }
+  dependsOn: [ r1, r2, r3, r4, r5 ]
+}
+
 #disable-next-line BCP081
-resource project 'Microsoft.CognitiveServices/accounts/projects@2025-04-01-preview' existing = { parent: account, name: projectName }
+resource project 'Microsoft.CognitiveServices/accounts/projects@2025-04-01-preview' = {
+  parent: account
+  name: 'proj-aks'
+  location: location
+  identity: { type: 'SystemAssigned' }
+  properties: { displayName: 'proj-aks' }
+}
+resource projPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: acr
+  name: guid(acr.id, account.id, 'proj', roles.acrPull)
+  properties: { principalId: project.identity.principalId, principalType: 'ServicePrincipal', roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.acrPull) }
+}
+
+
+resource me 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: account
+  name: guid(account.id, myObjectId, roles.foundryUser)
+  properties: { principalId: myObjectId, principalType: 'User', roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.foundryUser) }
+}
+
 #disable-next-line BCP081
-resource conn 'Microsoft.CognitiveServices/accounts/projects/connections@2025-04-01-preview' = {
+resource model 'Microsoft.CognitiveServices/accounts/deployments@2025-04-01-preview' = {
+  parent: account
+  name: 'gpt-6-luna'
+  sku: { name: 'GlobalStandard', capacity: 30 }
+  properties: { model: { name: 'gpt-6-luna', format: 'OpenAI', version: '2026-09-22' } }
+  dependsOn: [ project ]
+}
+
+resource appi 'Microsoft.Insights/components@2020-02-02' existing = { name: 'appi-agent-lab' }
+// traces in the Foundry portal
+#disable-next-line BCP081
+resource tracing 'Microsoft.CognitiveServices/accounts/projects/connections@2025-04-01-preview' = {
   parent: project
   name: 'appinsights'
   properties: {
@@ -1840,24 +820,270 @@ resource conn 'Microsoft.CognitiveServices/accounts/projects/connections@2025-04
     metadata: { ApiType: 'Azure', ResourceId: appi.id }
   }
 }
+#disable-next-line BCP081
+resource registry 'Microsoft.CognitiveServices/accounts/projects/connections@2025-04-01-preview' = {
+  parent: project
+  name: 'acr-connection'
+  properties: {
+    category: 'ContainerRegistry'
+    target: acr.properties.loginServer
+    authType: 'ManagedIdentity'
+    isSharedToAll: true
+    metadata: { ResourceId: acr.id }
+    credentials: { clientId: project.identity.principalId, resourceId: acr.id }
+  }
+}
+
+var zoneNames = [ 'privatelink.cognitiveservices.azure.com', 'privatelink.openai.azure.com', 'privatelink.services.ai.azure.com' ]
+resource pe 'Microsoft.Network/privateEndpoints@2024-05-01' = {
+  name: 'pe-${accountName}'
+  location: location
+  properties: {
+    subnet: { id: peSubnetId }
+    privateLinkServiceConnections: [ { name: 'account', properties: { privateLinkServiceId: account.id, groupIds: [ 'account' ] } } ]
+  }
+  dependsOn: [ project ]
+}
+resource peDns 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2024-05-01' = {
+  parent: pe
+  name: 'default'
+  properties: { privateDnsZoneConfigs: [for z in zoneNames: { name: replace(z, '.', '-'), properties: { privateDnsZoneId: resourceId('Microsoft.Network/privateDnsZones', z) } }] }
+}
+
+output accountName string = accountName
+output projectPrincipalId string = project.identity.principalId
 ````
 
+### scripts/env.sh
 
-## 25. References
+Source: [`scripts/env.sh`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/scripts/env.sh)
 
-| Microsoft Learn page | Last updated | Used for |
-|---|---|---|
-| [Set up private networking for Foundry Agent Service](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/virtual-networks) | 2026-12-16 | Injection at account creation, subnet delegation and size, regions, DNS zones |
-| [Deep dive into Agent Service networking](https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/agents-networking-deep-dive) | 2026-12-17 | Reserved ranges, sandbox egress through the subnet, firewall guidance |
-| [Hosted agents](https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/hosted-agents) | 2026-12-21 | Hosted agent sandbox, image pull, identity |
-| [Capability hosts](https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/capability-hosts) | 2026-12-16 | Account and project capability hosts; updates are not supported |
-| [Standard agent setup](https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/standard-agent-setup) | 2026-07-09 | Bring-your-own resources in the full setup (not used here) |
-| [Agent identity](https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/agent-identity) | 2026-12-21 | Agent identity starts without permissions; used by hosted code |
-| [Role-based access control for Foundry](https://learn.microsoft.com/en-us/azure/foundry/concepts/rbac-foundry) | 2026-12-16 | Foundry User role |
-| [Use private endpoints for Azure Storage](https://learn.microsoft.com/en-us/azure/storage/common/storage-private-endpoints) | 2026-10-15 | Same URL over private endpoint; one endpoint per sub-resource |
-| [Storage firewall rules](https://learn.microsoft.com/en-us/azure/storage/common/storage-network-security) | 2026-11-30 | Public endpoint network rules |
-| [Assign an Azure role for blob data access](https://learn.microsoft.com/en-us/azure/storage/blobs/assign-azure-role-data-access) | 2026-11-24 | Container scope; role changes can take up to 10 minutes |
-| [Internal load balancer in AKS](https://learn.microsoft.com/en-us/azure/aks/internal-lb) | 2026-07-31 | Annotations, VNet reachability, Network Contributor |
-| [Private endpoint private DNS zone values](https://learn.microsoft.com/en-us/azure/private-link/private-endpoint-dns) | 2026-11-25 | Zone names |
+````bash
+# Shared by the other scripts: finds the resources by name in the resource group.
+RG=${RG:-rg-agent-aks-lab}
+AKS=aks-agent-lab
+PROJECT=proj-aks
+ACCOUNT=$(az cognitiveservices account list -g $RG --query "[?starts_with(name,'foundryk8s')].name | [0]" -o tsv)
+ACR=$(az acr list -g $RG --query "[0].name" -o tsv)
+STORAGE=$(az storage account list -g $RG --query "[?starts_with(name,'stagent')].name | [0]" -o tsv)
+BASE="https://$ACCOUNT.services.ai.azure.com/api/projects/$PROJECT"
+AUTH="Authorization: Bearer $(az account get-access-token --resource https://ai.azure.com --query accessToken -o tsv)"
 
-Microsoft Learn does not describe this exact combination (hosted agent, Blob private endpoint and AKS internal load balancer) in one page; the AKS reachability result comes from the test in this document.
+ask() { # ask "<question>"
+  curl -sS --max-time 300 -X POST "$BASE/agents/files-agent/endpoint/protocols/openai/responses?api-version=v1" \
+    -H "$AUTH" -H "Content-Type: application/json" -d "{\"input\":\"$1\"}" |
+    python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["output"][0]["content"][0]["text"] if d.get("output") else d)'
+}
+````
+
+### scripts/deploy.sh
+
+Source: [`scripts/deploy.sh`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/scripts/deploy.sh)
+
+````bash
+#!/usr/bin/env bash
+# Build the agent image, create the hosted agent and give its identity access to the container.
+# Needs infra/base.bicep and infra/foundry.bicep already deployed.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/env.sh
+
+az acr build -r "$ACR" -t filesagent:v1 ./agent
+
+CREATE=$(curl -sS --max-time 120 -X POST "$BASE/agents?api-version=v1" -H "$AUTH" -H "Content-Type: application/json" -d "{\"name\":\"files-agent\",\"definition\":{\"kind\":\"hosted\",\"container_configuration\":{\"image\":\"$ACR.azurecr.io/filesagent:v1\"},\"cpu\":\"0.5\",\"memory\":\"1Gi\",\"protocol_versions\":[{\"protocol\":\"responses\",\"version\":\"2.0.0\"}],\"environment_variables\":{\"PYTHONNOUSERSITE\":\"1\",\"AZURE_AI_MODEL_DEPLOYMENT_NAME\":\"gpt-6-luna\",\"CONTAINER_URL\":\"https://$STORAGE.blob.core.windows.net/agent-files\"}}}")
+AGENT_ID=$(echo "$CREATE" | python3 -c 'import sys,json;d=json.load(sys.stdin);print((d.get("instance_identity") or d["versions"]["latest"]["instance_identity"])["principal_id"])')
+
+SCOPE=$(az storage account show -g "$RG" -n "$STORAGE" --query id -o tsv)/blobServices/default/containers/agent-files
+az role assignment create --assignee-object-id "$AGENT_ID" --assignee-principal-type ServicePrincipal \
+  --role "Storage Blob Data Contributor" --scope "$SCOPE" -o none
+
+for i in $(seq 1 60); do
+  STATUS=$(curl -sS "$BASE/agents/files-agent/versions/1?api-version=v1" -H "$AUTH" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("status"))')
+  echo "agent: $STATUS"
+  [ "$STATUS" = active ] && break
+  [ "$STATUS" = failed ] && exit 1
+  sleep 15
+done
+echo "Wait a few minutes for the role assignment, then run scripts/test.sh"
+````
+
+## 11. Tests and results
+
+### scripts/test.sh
+
+Source: [`scripts/test.sh`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/scripts/test.sh)
+
+````bash
+#!/usr/bin/env bash
+# Write, read and list through the agent, then show its pods on the cluster.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/env.sh
+
+for q in "Write a file from-aks.txt containing: written by an agent running on AKS" \
+         "Read from-aks.txt and quote it" \
+         "List the files and tell me the storage IP"; do
+  echo; echo "> $q"; ask "$q"
+done
+
+echo; echo "== pods"
+az aks command invoke -g "$RG" -n "$AKS" --query logs -o tsv --command \
+  "kubectl get pods -A -o custom-columns=NAMESPACE:.metadata.namespace,POD:.metadata.name,NODE:.spec.nodeName,RUNTIME:.spec.runtimeClassName | grep -E 'NAMESPACE|foundry-proj'"
+````
+
+Output ([`verification/09-end-to-end.txt`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/verification/09-end-to-end.txt)):
+
+```text
+> Write a file verification.txt containing: verification run on AKS
+Created `verification.txt` containing: `verification run on AKS`
+
+tool results: [{"write_file": {"written": "verification.txt", "bytes": 23}}]
+
+> Read verification.txt and quote it
+> verification run on AKS
+
+tool results: [{"read_file": {"name": "verification.txt", "content": "verification run on AKS"}}]
+
+> List the files and tell me the storage IP
+Files: `after-lockdown.txt`, `aks-proof.txt`, `from-aks.txt`, `hello.txt`, `notes.txt`, `playground-aks.txt`, `playground.txt`, `verification.txt`
+
+Storage IP: `172.16.1.7`
+
+tool results: [{"list_files": {"files": ["after-lockdown.txt", "aks-proof.txt", "from-aks.txt", "hello.txt", "notes.txt", "playground-aks.txt", "playground.txt", "verification.txt"], "storage_ip": "172.16.1.7"}}]
+```
+
+Output ([`verification/07-storage.txt`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/verification/07-storage.txt)):
+
+```text
+$ az storage account list -g rg-agent-aks-lab --query '[].{name:name,publicAccess:publicNetworkAccess,defaultAction:networkRuleSet.defaultAction,sharedKey:allowSharedKeyAccess}' -o table
+Name             PublicAccess    DefaultAction    SharedKey
+---------------  --------------  ---------------  -----------
+stagentaksaj3so  Enabled         Deny             False
+stsnapaksaj3so   Disabled        Allow            False
+
+$ az storage blob list --account-name stagentaksaj3so -c agent-files --auth-mode login --query '[].{name:name,bytes:properties.contentLength}' -o table
+Name                Bytes
+------------------  -------
+after-lockdown.txt  34
+aks-proof.txt       5
+from-aks.txt        34
+hello.txt           27
+notes.txt           11
+playground-aks.txt  24
+playground.txt      35
+verification.txt    16
+```
+
+**Figure: Playground: write and list, with the log stream of the AKS pod on the right**
+
+![Playground: write and list, with the log stream of the AKS pod on the right](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/06-playground.png)
+
+## 12. Monitoring: how to see that requests run on AKS
+
+The **Code asset** field in Foundry only names the container image; it looks the same wherever the agent runs. These show the actual execution:
+
+| Where | What you see |
+|---|---|
+| `scripts/monitor.sh` | Requests in `foundry-router`, agent pods, agent container logs |
+| AKS portal, Workloads, namespace `foundry-proj-...` | One `sbx-...` deployment per session |
+| Foundry playground, Log stream | Live log of the sandbox pod |
+| Foundry Traces tab | Each agent invocation |
+
+Example from 2026-12-28. The same request ID appears in the router and in the agent container:
+
+```text
+router  2026-12-28T17:23:09 POST /responses 200 5390ms d03b0dd1-be47-46c6-be64-b2109e989652 sbx-fe9dfa833164
+agent   17:23:14 Inbound POST /responses completed with status 200 in 5386.5ms (x-request-id: d03b0dd1-be47-46c6-be64-b2109e989652)
+```
+
+Observed behaviour:
+
+- A request without a conversation starts a new session, so a new sandbox pod. The first request waits while the pod starts (the router logs `503` readiness probes during that time).
+- Idle sandboxes are scaled to `0/0`. Their `kubectl` logs are gone then. To keep logs, send them to Log Analytics (for example Container insights); this was not set up here.
+
+### scripts/monitor.sh
+
+Source: [`scripts/monitor.sh`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/scripts/monitor.sh)
+
+````bash
+#!/usr/bin/env bash
+# Show the agent requests that went through the AKS cluster. Usage: scripts/monitor.sh [since, default 15m]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/env.sh
+SINCE=${1:-15m}
+CMD=$(cat <<KUBE
+echo "== requests through foundry-router"
+kubectl logs -n foundry-system -l app.kubernetes.io/component=router -c envoy --since=$SINCE --tail=-1 |
+  grep '"method":"POST"' | grep '"path":"/responses"' || true
+echo; echo "== agent pods"
+NS=\$(kubectl get ns -o name | grep foundry-proj | cut -d/ -f2)
+kubectl get pods -n \$NS -o wide | cut -c1-160
+echo; echo "== what the agent containers logged"
+for p in \$(kubectl get pods -n \$NS -o name | grep sbx); do
+  echo "--- \$p"; kubectl logs -n \$NS \$p -c agent --since=$SINCE | grep -E 'Inbound|HTTP Request|completed' | cut -c1-220
+done
+KUBE
+)
+az aks command invoke -g "$RG" -n "$AKS" --query logs -o tsv --command "$CMD" | python3 -c '
+import sys, json
+for line in sys.stdin:
+    if line.startswith("{"):
+        r = json.loads(line)
+        print(r["timestamp"][:19], r["method"], r["path"], r["response_code"], str(r["duration_ms"]) + "ms", r["request_id"], r["sandbox_id"][:16])
+    else:
+        print(line, end="")
+'
+````
+
+## 13. Traces
+
+**Figure: Traces of files-agent**
+
+![Traces of files-agent](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/07-traces.png)
+
+**Figure: One invoke_agent trace**
+
+![One invoke_agent trace](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/08-trace-detail.png)
+
+Model calls appear as separate traces from `invoke_agent`. A likely cause is that the agent runs its tool loop with `run_in_executor`, which does not carry the trace context; this was not verified.
+
+The agent log shows a few `Connection refused` warnings from the trace exporter. They happened while the telemetry pod on the node was restarting; the exporter retried and no `Failed to export` message was logged.
+
+## 14. Problems met and fixes
+
+| Problem | Fix |
+|---|---|
+| Existing Foundry resource cannot be bound to AKS | Created a new one, then deleted the old one |
+| `KataVmIsolation` rejected with API version 2025-05-01 | Use `2025-10-01` |
+| Enabling network policy failed with `InsufficientVCPUQuota` (20 vCPU) | Removed the sandbox pool, applied the policy, created the pool again |
+| Capability host request returned a conflict | None needed: Foundry had already created it |
+| Deleting the old account failed while its project existed | Waited for the project deletion to finish |
+| Old delegated subnet `InUseSubnetCannotBeDeleted` | Azure releases it some time after the account is purged |
+
+## 15. Limits, not tested, cost and cleanup
+
+Not supported on your own AKS (per Microsoft, preview): deploy from source code, session compute exec, session ports, Azure Policy egress governance, memory snapshots, private skill catalog.
+
+Not tested: deployment into an empty resource group, custom NSG or firewall rules, private registry, private AKS API server, access to storage from a non-allowed network, whether model calls from the pod use the private endpoint, contents of the snapshot storage, scaling and load.
+
+Cost: the two nodes and private endpoints bill all the time. Roughly 15 USD per day for the nodes; check the Azure pricing calculator.
+
+```bash
+az aks stop -g rg-agent-aks-lab -n aks-agent-lab     # stop paying for nodes between tests
+az group delete -n rg-agent-aks-lab                  # remove everything
+az cognitiveservices account purge -g rg-agent-aks-lab -n <foundry-name> -l swedencentral
+```
+
+Stopping the cluster stops the agents. Restart behaviour was not tested.
+
+## 16. References
+
+- <https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/hosted-agent-own-aks>
+- <https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/hosted-agent-own-aks-architecture-resources>
+- <https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/hosted-agent-own-aks-prerequisites>
+- <https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/manually-prepare-hosted-agent-own-aks-resources>
+- <https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/byo-aks-network-and-firewall-rules>
+- <https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/deploy-hosted-agent>
+- <https://learn.microsoft.com/en-us/azure/templates/microsoft.cognitiveservices/accounts>
+- <https://github.com/Azure-Samples/foundry-hosted-agents-on-your-aks>

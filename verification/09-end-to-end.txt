@@ -1,47 +1,17 @@
 
-> files-agent: Write a file verification.txt containing: verification run
-Created `verification.txt` containing `verification run`.
+> Write a file verification.txt containing: verification run on AKS
+Created `verification.txt` containing: `verification run on AKS`
 
-tool results: [{"write_file": {"written": "verification.txt", "bytes": 16}}]
+tool results: [{"write_file": {"written": "verification.txt", "bytes": 23}}]
 
-> files-agent: Read verification.txt and quote it
-> verification run
+> Read verification.txt and quote it
+> verification run on AKS
 
-tool results: [{"read_file": {"name": "verification.txt", "content": "verification run"}}]
+tool results: [{"read_file": {"name": "verification.txt", "content": "verification run on AKS"}}]
 
-> files-agent: List the files and tell me the storage IP
-Files: `after-lockdown.txt`, `hello.txt`, `notes.txt`, `verification.txt`  
+> List the files and tell me the storage IP
+Files: `after-lockdown.txt`, `aks-proof.txt`, `from-aks.txt`, `hello.txt`, `notes.txt`, `playground-aks.txt`, `playground.txt`, `verification.txt`
+
 Storage IP: `172.16.1.7`
 
-tool results: [{"list_files": {"files": ["after-lockdown.txt", "hello.txt", "notes.txt", "verification.txt"], "storage_ip": "172.16.1.7"}}]
-
-> net-probe: probe
-[
- {
-  "url": "http://172.16.7.200",
-  "dns": [
-   "172.16.7.200"
-  ],
-  "tcp": "ok",
-  "source_ip": "169.254.0.2",
-  "http": 200,
-  "body": "<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\">\n<head>\n    <link rel=\"stylesheet\" type=\"text/css\" href=\"/static/default.css\">\n    <title>Welcome to Azure Container Service (AKS)</title>\n\n "
- },
- {
-  "url": "http://hello.lab.internal",
-  "dns": [
-   "172.16.7.200"
-  ],
-  "tcp": "ok",
-  "source_ip": "169.254.0.2",
-  "http": 200,
-  "body": "<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\">\n<head>\n    <link rel=\"stylesheet\" type=\"text/css\" href=\"/static/default.css\">\n    <title>Welcome to Azure Container Service (AKS)</title>\n\n "
- }
-]
-
-$ az aks command invoke -g rg-agent-aks-lab -n aks-agent-lab --command 'kubectl logs deploy/hello --since=2m | grep GET' --query logs -o tsv
-[pid: 15|app: 0|req: 5/5] 172.16.0.100 () {36 vars in 451 bytes} [Mon Dec 28 15:17:25 2026] GET / => generated 627 bytes in 0 msecs (HTTP/1.1 200) 2 headers in 80 bytes (1 switches on core 0)
-172.16.0.100 - - [28/Dec/2026:15:17:25 +0000] "GET / HTTP/1.1" 200 627 "-" "Python-urllib/3.12" "-"
-[pid: 15|app: 0|req: 6/6] 172.16.0.100 () {36 vars in 457 bytes} [Mon Dec 28 15:17:25 2026] GET / => generated 627 bytes in 0 msecs (HTTP/1.1 200) 2 headers in 80 bytes (1 switches on core 0)
-172.16.0.100 - - [28/Dec/2026:15:17:25 +0000] "GET / HTTP/1.1" 200 627 "-" "Python-urllib/3.12" "-"
-
+tool results: [{"list_files": {"files": ["after-lockdown.txt", "aks-proof.txt", "from-aks.txt", "hello.txt", "notes.txt", "playground-aks.txt", "playground.txt", "verification.txt"], "storage_ip": "172.16.1.7"}}]

@@ -1,19 +1,18 @@
 
-$ az storage account show -g rg-agent-aks-lab -n stagentaksaj3so --query '{publicNetworkAccess:publicNetworkAccess,defaultAction:networkRuleSet.defaultAction,ipRules:networkRuleSet.ipRules[].ipAddressOrRange,sharedKey:allowSharedKeyAccess,anonymous:allowBlobPublicAccess,tls:minimumTlsVersion}' -o json
-{
-  "anonymous": false,
-  "defaultAction": "Deny",
-  "ipRules": [
-    "<your-public-ip>"
-  ],
-  "publicNetworkAccess": "Enabled",
-  "sharedKey": false,
-  "tls": "TLS1_2"
-}
+$ az storage account list -g rg-agent-aks-lab --query '[].{name:name,publicAccess:publicNetworkAccess,defaultAction:networkRuleSet.defaultAction,sharedKey:allowSharedKeyAccess}' -o table
+Name             PublicAccess    DefaultAction    SharedKey
+---------------  --------------  ---------------  -----------
+stagentaksaj3so  Enabled         Deny             False
+stsnapaksaj3so   Disabled        Allow            False
 
 $ az storage blob list --account-name stagentaksaj3so -c agent-files --auth-mode login --query '[].{name:name,bytes:properties.contentLength}' -o table
 Name                Bytes
 ------------------  -------
 after-lockdown.txt  34
+aks-proof.txt       5
+from-aks.txt        34
 hello.txt           27
 notes.txt           11
+playground-aks.txt  24
+playground.txt      35
+verification.txt    16

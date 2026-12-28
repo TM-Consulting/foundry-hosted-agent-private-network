@@ -8,6 +8,7 @@ COPY --from=uv /uv /uvx /bin/
 WORKDIR /app/user_agent
 COPY pyproject.toml uv.lock uv.toml ./
 RUN uv sync --frozen --no-dev --no-install-project
+RUN uv pip install --python .venv/bin/python "azure-storage-blob>=12.19,<13"
 
 COPY . .
 
