@@ -25,6 +25,7 @@ Built and tested on 2026-12-28 in `swedencentral`.
 
 | Folder | Content |
 |---|---|
+| [docs/](docs/) | **Every pod explained, and a step-by-step test** |
 | [infra/](infra/) | Bicep templates |
 | [agent/](agent/) | Agent source and Dockerfile |
 | [scripts/](scripts/) | Deploy, test, monitor, verify |
@@ -944,9 +945,16 @@ Created `verification.txt` containing: `verification run on AKS`
 tool results: [{"write_file": {"written": "verification.txt", "bytes": 23}}]
 
 > Read verification.txt and quote it
-{'error': {'code': 'aks_insufficient_capacity', 'message': 'The AKS sandbox node pool does not have enough capacity to schedule the sandbox. Free idle sessions, enable cluster autoscaling, or increase the sandbox node pool size, then try again. [Request ID: cac549a15db08d38e3ed42d4105d43da]', 'type': 'invalid_request_error', 'details': [], 'additionalInfo': {'request_id': 'cac549a15db08d38e3ed42d4105d43da', 'rate_limit_source': 'unknown'}}}
+> verification run on AKS
+
+tool results: [{"read_file": {"name": "verification.txt", "content": "verification run on AKS"}}]
 
 > List the files and tell me the storage IP
+Files: after-lockdown.txt, aks-proof.txt, from-aks.txt, hello.txt, <user>.txt, notes.txt, playground-aks.txt, playground.txt, test-7781.txt, verification.txt
+
+Storage IP: 172.16.1.7
+
+tool results: [{"list_files": {"files": ["after-lockdown.txt", "aks-proof.txt", "from-aks.txt", "hello.txt", "<user>.txt", "notes.txt", "playground-aks.txt", "playground.txt", "test-7781.txt", "verification.txt"], "storage_ip": "172.16.1.7"}}]
 ```
 
 Output ([`verification/07-storage.txt`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/verification/07-storage.txt)):
@@ -996,6 +1004,7 @@ agent   17:23:14 Inbound POST /responses completed with status 200 in 5386.5ms (
 Observed behaviour:
 
 - A request without a conversation starts a new session, so a new sandbox pod. The first request waits while the pod starts (the router logs `503` readiness probes during that time).
+- One sandbox node holds about 10 sessions. A full node returns `aks_insufficient_capacity`. Sending the same `agent_session_id` reuses a pod. See [docs/](docs/).
 - Idle sandboxes are scaled to `0/0`. Their `kubectl` logs are gone then. To keep logs, send them to Log Analytics (for example Container insights); this was not set up here.
 
 ### scripts/monitor.sh
@@ -1054,6 +1063,7 @@ The agent log shows a few `Connection refused` warnings from the trace exporter.
 | Existing Foundry resource cannot be bound to AKS | Created a new one, then deleted the old one |
 | `KataVmIsolation` rejected with API version 2025-05-01 | Use `2025-10-01` |
 | Enabling network policy failed with `InsufficientVCPUQuota` (20 vCPU) | Removed the sandbox pool, applied the policy, created the pool again |
+| A request failed with `aks_insufficient_capacity` | Too many sessions on one node; reuse `agent_session_id` or add nodes |
 | Capability host request returned a conflict | None needed: Foundry had already created it |
 | Deleting the old account failed while its project existed | Waited for the project deletion to finish |
 | Old delegated subnet `InUseSubnetCannotBeDeleted` | Waited; Azure released it about 20 minutes after the purge was requested |

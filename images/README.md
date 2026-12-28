@@ -12,3 +12,9 @@ Portal screenshots from 2026-12-28. Grey boxes hide account details, IDs and add
 | `06-playground.png` | Agent test with log stream |
 | `07-traces.png` | Trace list |
 | `08-trace-detail.png` | One trace |
+| `09-test-playground.png` | Marked test request and pod log stream |
+| `10-deployments-idle-and-active.png` | Active (1/1) and suspended (0/0) agent deployments |
+| `11-pods-foundry-system.png` | Foundry pods |
+| `12-pods-agent-namespace.png` | Project collector and agent pods |
+| `13-agent-pod-overview.png` | One agent pod |
+| `14-agent-pod-containers.png` | Its three containers |

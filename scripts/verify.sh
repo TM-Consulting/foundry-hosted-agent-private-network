@@ -9,7 +9,7 @@ SUB=$(az account show --query id -o tsv); TENANT=$(az account show --query tenan
 
 redact() { sed -E -e "s/$SUB/<subscription-id>/g" -e "s/$TENANT/<tenant-id>/g" -e "s/$IP/<my-ip>/g" \
   -e 's/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/<guid>/g' \
-  -e '/pkg_resources|UserWarning|^WARNING/d'; }
+  -e "s/$(whoami)/<user>/g" -e '/pkg_resources|UserWarning|^WARNING/d'; }
 run() { echo; echo "\$ $1" | redact; eval "$1" 2>&1 | redact; }
 kube() { run "az aks command invoke -g $RG -n $AKS --query logs -o tsv --command \"$1\""; }
 sec() { exec > verification/$1.txt; }
