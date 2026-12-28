@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Lab / proof of concept. Not production ready (see section 19) |
+| Status | Lab / proof of concept. Not production ready (see section 23) |
 | Tested on | 2026-12-28 |
 | Region | Sweden Central (`swedencentral`) |
 | Resource group | `rg-agent-aks-lab` |
@@ -13,24 +13,28 @@
 1. [Summary](#1-summary)
 2. [Concepts](#2-concepts)
 3. [Architecture](#3-architecture)
-4. [Azure resources](#4-azure-resources)
-5. [Network configuration](#5-network-configuration)
-6. [DNS configuration](#6-dns-configuration)
-7. [NSG, routing and firewall](#7-nsg-routing-and-firewall)
-8. [AKS configuration](#8-aks-configuration)
-9. [Storage configuration](#9-storage-configuration)
-10. [Identities and role assignments](#10-identities-and-role-assignments)
-11. [Foundry, registry and agents configuration](#11-foundry-registry-and-agents-configuration)
-12. [The files agent](#12-the-files-agent)
-13. [The network probe agent and the AKS app](#13-the-network-probe-agent-and-the-aks-app)
-14. [Deployment from scratch](#14-deployment-from-scratch)
-15. [How to test](#15-how-to-test)
-16. [Verification](#16-verification)
-17. [Troubleshooting](#17-troubleshooting)
-18. [Cost and cleanup](#18-cost-and-cleanup)
-19. [Limits and next steps](#19-limits-and-next-steps)
-20. [Source code](#20-source-code)
-21. [References](#21-references)
+4. [Foundry and AKS: the difference and how they communicate](#4-foundry-and-aks-the-difference-and-how-they-communicate)
+5. [Hosted agent running on your own AKS (preview, not tested)](#5-hosted-agent-running-on-your-own-aks-preview-not-tested)
+6. [Azure resources](#6-azure-resources)
+7. [Network configuration](#7-network-configuration)
+8. [DNS configuration](#8-dns-configuration)
+9. [NSG, routing and firewall](#9-nsg-routing-and-firewall)
+10. [AKS configuration](#10-aks-configuration)
+11. [Storage configuration](#11-storage-configuration)
+12. [Identities and role assignments](#12-identities-and-role-assignments)
+13. [Foundry, registry and agents configuration](#13-foundry-registry-and-agents-configuration)
+14. [The files agent](#14-the-files-agent)
+15. [The network probe agent and the AKS app](#15-the-network-probe-agent-and-the-aks-app)
+16. [Deployment from scratch](#16-deployment-from-scratch)
+17. [How to test](#17-how-to-test)
+18. [Playground examples](#18-playground-examples)
+19. [Traces](#19-traces)
+20. [Verification](#20-verification)
+21. [Troubleshooting](#21-troubleshooting)
+22. [Cost and cleanup](#22-cost-and-cleanup)
+23. [Limits and next steps](#23-limits-and-next-steps)
+24. [Source code](#24-source-code)
+25. [References](#25-references)
 
 ## 1. Summary
 
@@ -111,7 +115,85 @@ agent code asks for  stagentaksaj3so.blob.core.windows.net
   -> traffic goes agent-subnet -> private endpoint in pe-subnet -> Storage
 ```
 
-## 4. Azure resources
+## 4. Foundry and AKS: the difference and how they communicate
+
+**Foundry and AKS do different jobs in this lab.**
+
+| | Microsoft Foundry | AKS (`aks-agent-lab`) |
+|---|---|---|
+| What it is here | The service that **runs the agent** | A separate application the agent **calls** |
+| What runs on it | `files-agent` and `net-probe` containers | One sample web page (`hello`) |
+| Who manages the servers | Microsoft | You (the node pool) |
+| Visible in `kubectl get pods`? | The agents are **not** there | Only the `hello` pod |
+| Needed for the storage goal? | Yes | **No.** It can be deleted |
+
+### How the agent talks to AKS
+
+It is a plain HTTP call over your virtual network. There is no connector, plug-in or registration between Foundry and AKS.
+
+```
+1. You            -> Foundry endpoint        HTTPS + Entra ID token
+2. Foundry        -> agent sandbox           Microsoft runs your container
+3. agent code     -> asks DNS for hello.lab.internal        -> 172.16.7.200
+4. agent sandbox  -> leaves through agent-subnet (e.g. 172.16.0.100)
+5.                -> AKS internal load balancer 172.16.7.200:80   (aks-subnet)
+6.                -> pod 10.244.0.177:80, and the answer goes back the same way
+```
+
+The connection is **started by the agent**. AKS never calls Foundry. These four things make it work:
+
+1. Network injection, so the agent's traffic leaves from your VNet.
+2. An AKS service of type `LoadBalancer` marked internal, with a fixed private IP.
+3. A private DNS record (optional; calling the IP also works).
+4. No NSG blocking the path (the default `AllowVnetInBound` rule allows it).
+
+**Azure roles play no part in this call.** The sample page has no authentication: anything in the VNet can call it. A real API on AKS should require a token and check it.
+
+The whole call is this code (from `agent/main.py`):
+
+```python
+with urllib.request.urlopen("http://hello.lab.internal", timeout=10) as r:
+    print(r.status, r.read(200))
+```
+
+## 5. Hosted agent running on your own AKS (preview, not tested)
+
+Microsoft also has a **preview** option where the hosted agent itself runs on **your** AKS cluster. **This lab does not use it, and it was not tested.** The information below is from Microsoft Learn.
+
+| | This lab (tested) | Hosted agent on your own AKS (preview, not tested) |
+|---|---|---|
+| Where agent code runs | Microsoft-managed sandbox | A dedicated node pool in your cluster |
+| Chosen when | n/a | When the Foundry resource is created |
+| How Foundry reaches it | n/a | Foundry calls a `foundry-router` load balancer in your cluster on TCP 443 (internal with private networking) |
+| What gets installed | Nothing | An AKS cluster extension installed by Foundry |
+| You manage | VNet, DNS, endpoints | Also the cluster, node pools and egress rules |
+
+Requirements listed by Microsoft:
+
+- AKS Standard, Kubernetes 1.31 or later (not AKS Automatic or Arc)
+- Azure CNI Overlay or Pod Subnet, with network policy enabled
+- OIDC issuer and Workload Identity enabled
+- A user node pool on Azure Linux with `KataVmIsolation` (recommended `Standard_D8as_v5`), labelled `agents.ai.azure.com/sandbox-node=true`
+- Foundry account, AKS and storage account in the same subscription; AKS in the Foundry region
+- `Owner`, or `Contributor` plus `Role Based Access Control Administrator`
+
+Some regions send this traffic over the public network (Japan West, Poland Central, Switzerland West, UK West, West Central US). Sweden Central is not in that list.
+
+How to create it (Microsoft sample, not run here):
+
+```bash
+az extension add --name aks-preview --upgrade
+az extension add --name application-insights --upgrade
+azd extension install microsoft.foundry --source azd
+az provider register --namespace Microsoft.KubernetesConfiguration
+git clone https://github.com/Azure-Samples/foundry-hosted-agents-on-your-aks
+# set AZURE_SUBSCRIPTION_ID, AZURE_LOCATION, RESOURCE_GROUP, AKS_NAME, KUBERNETES_VERSION
+# run the provision_aks script once to preview, then again with --apply
+```
+
+Sources: [overview](https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/hosted-agent-own-aks), [prerequisites](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/hosted-agent-own-aks-prerequisites), [network rules](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/byo-aks-network-and-firewall-rules), [feature availability](https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/hosted-agent-own-aks-feature-availability).
+
+## 6. Azure resources
 
 | Name | Type | Purpose |
 |---|---|---|
@@ -123,7 +205,7 @@ agent code asks for  stagentaksaj3so.blob.core.windows.net
 | `stagentaksaj3so` | Storage account (Standard_LRS) | Container `agent-files` |
 | `aks-agent-lab` | AKS 1.36.6, 1 node `Standard_B2s_v2`, Azure CNI Overlay | Target for the network test |
 | `pe-foundryaksaj3so`, `pe-stagentaksaj3so` | Private endpoints | Private access to Foundry and Blob |
-| 5 private DNS zones | See section 6 | Name resolution |
+| 5 private DNS zones | See section 8 | Name resolution |
 | `MC_rg-agent-aks-lab_aks-agent-lab_swedencentral` | Resource group | Managed by AKS (nodes, load balancer) |
 
 **Figure: Resource group rg-agent-aks-lab**
@@ -131,7 +213,9 @@ agent code asks for  stagentaksaj3so.blob.core.windows.net
 ![Resource group rg-agent-aks-lab](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/01-resource-group.png)
 
 
-## 5. Network configuration
+Added for tracing: `law-agent-lab` (Log Analytics workspace) and `appi-agent-lab` (Application Insights), connected to the project as `appinsights`.
+
+## 7. Network configuration
 
 ### Subnets
 
@@ -196,7 +280,7 @@ Public access is limited to one IP. The agent leaves through the delegated subne
 > az storage account update -g rg-agent-aks-lab -n stagentaksaj3so --public-network-access Disabled
 > ```
 
-## 6. DNS configuration
+## 8. DNS configuration
 
 No custom DNS server is used. The VNet uses Azure-provided DNS with private DNS zones linked to it. Auto-registration is off on every link.
 
@@ -247,7 +331,7 @@ No custom DNS server is used. The VNet uses Azure-provided DNS with private DNS 
 
 Records in the `privatelink` zones are created by the private endpoint DNS zone group. The `lab.internal` record is created by `main.bicep` and points to the fixed load balancer IP.
 
-## 7. NSG, routing and firewall
+## 9. NSG, routing and firewall
 
 | Where | NSG | Route table | Firewall |
 |---|---|---|---|
@@ -278,7 +362,7 @@ The agent reaches AKS because of `AllowVnetInBound`.
 
 Microsoft's networking guidance says to allow the `AzureActiveDirectory` service tag and the identity endpoints, and not to use TLS inspection. From the agent subnet you also need TCP 443 to the private endpoint subnet and the application port (here TCP 80) to the AKS load balancer.
 
-## 8. AKS configuration
+## 10. AKS configuration
 
 | Setting | Value |
 |---|---|
@@ -319,7 +403,7 @@ Microsoft's networking guidance says to allow the `AzureActiveDirectory` service
 
 Manifest: [`k8s/app.yaml`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/k8s/app.yaml)
 
-## 9. Storage configuration
+## 11. Storage configuration
 
 | Setting | Value |
 |---|---|
@@ -345,7 +429,7 @@ Manifest: [`k8s/app.yaml`](https://github.com/TM-Consulting/foundry-hosted-agent
 ![Files written by the agent](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/23-container-files.png)
 
 
-## 10. Identities and role assignments
+## 12. Identities and role assignments
 
 | Identity | Role | Scope | Why | Created by |
 |---|---|---|---|---|
@@ -380,7 +464,22 @@ az role assignment create --assignee-object-id "$AGENT_PID" --assignee-principal
 
 `AGENT_PID` is `instance_identity.principal_id` from the response of the create-agent call. A new agent identity starts with no permissions, and hosted agent code cannot use the project identity.
 
-## 11. Foundry, registry and agents configuration
+### Role assignments in the portal
+
+**Figure: Container agent-files: the files-agent identity has Storage Blob Data Contributor**
+
+![Container agent-files: the files-agent identity has Storage Blob Data Contributor](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/33-roles-container.png)
+
+**Figure: Registry: AcrPull for the project identity and both agent identities**
+
+![Registry: AcrPull for the project identity and both agent identities](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/34-roles-registry.png)
+
+**Figure: VNet: Network Contributor for the AKS identity (to create its load balancer, not for Foundry)**
+
+![VNet: Network Contributor for the AKS identity (to create its load balancer, not for Foundry)](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/35-roles-vnet.png)
+
+
+## 13. Foundry, registry and agents configuration
 
 | Item | Value |
 |---|---|
@@ -402,7 +501,7 @@ The exact REST calls are in the `run.sh` and `storage.sh` listings in the source
 ![Both hosted agents running in the Foundry portal](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/25-foundry-agents.png)
 
 
-## 12. The files agent
+## 14. The files agent
 
 Folder `agent-storage/`. Agent name `files-agent`, version 1, 0.5 CPU, 1 GiB memory, protocol `responses` 2.0.0.
 
@@ -438,7 +537,7 @@ The tool loop stops after 6 rounds. Tool errors are returned as text, so permiss
 
 Full source and Dockerfile are in the source code section.
 
-## 13. The network probe agent and the AKS app
+## 15. The network probe agent and the AKS app
 
 `agent/main.py` (agent `net-probe`) has no model. For each URL in `TARGETS` it reports DNS resolution, TCP connection, HTTP status and the first 200 characters of the body. `TARGETS` is `http://172.16.7.200,http://hello.lab.internal`.
 
@@ -446,7 +545,7 @@ Full source and Dockerfile are in the source code section.
 
 > **Do not rely on "TCP ok" alone.** Inside the sandbox the TCP connection succeeded (local address `169.254.0.2`) even when no backend was running. Only an HTTP response proves the target is reachable.
 
-## 14. Deployment from scratch
+## 16. Deployment from scratch
 
 ### 9.1 Prerequisites
 
@@ -534,7 +633,13 @@ az acr build -r acragentaksaj3so -t filesagent:v2 --platform linux/amd64 ./agent
 
 Running `storage.sh` or `storage.bicep` again resets storage public network access to `Disabled`, which also blocks browsing from the workstation.
 
-## 15. How to test
+### Step 5: tracing
+
+```bash
+az deployment group create -g rg-agent-aks-lab -n tracing -f tracing.bicep -p accountName=foundryaksaj3so
+```
+
+## 17. How to test
 
 ```bash
 BASE=https://foundryaksaj3so.services.ai.azure.com/api/projects/proj-aks
@@ -572,7 +677,93 @@ AKS log:
 172.16.0.122 - - [28/Dec/2026:14:49:22 +0000] "GET / HTTP/1.1" 200 627 "-" "Python-urllib/3.12" "-"
 ```
 
-## 16. Verification
+## 18. Playground examples
+
+In the Foundry portal open the project `proj-aks`, then **Build > Agents**, pick an agent and use **Playground**. The right panel streams the container logs.
+
+| Agent | Prompt | Result |
+|---|---|---|
+| `files-agent` | Write a file playground.txt containing: tested from the Foundry playground. Then read it back. | 35 bytes written and read back |
+| `files-agent` | List the files and tell me the storage IP | 5 files, `172.16.1.7` |
+| `net-probe` | probe | HTTP 200 from both AKS addresses |
+
+**Figure: Write and read from the playground**
+
+![Write and read from the playground](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/26-playground-write-read.png)
+
+
+**Figure: List files and private storage IP**
+
+![List files and private storage IP](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/27-playground-list-files.png)
+
+
+**Figure: net-probe reaching AKS**
+
+![net-probe reaching AKS](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/30-playground-net-probe.png)
+
+
+**Figure: Agent details and endpoint**
+
+![Agent details and endpoint](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/28-agent-details.png)
+
+
+**Figure: Agent identity**
+
+![Agent identity](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/29-agent-identity.png)
+
+
+## 19. Traces
+
+Tracing needs an Application Insights resource connected to the project. `tracing.bicep` creates it. No code change or new agent version was needed.
+
+```bash
+az deployment group create -g rg-agent-aks-lab -n tracing -f tracing.bicep -p accountName=foundryaksaj3so
+```
+
+View them under **Build > Agents > (agent) > Traces**. Reading traces needs `Log Analytics Reader` on the Application Insights resource (an `Owner` already has it).
+
+**Figure: Trace list with duration and tokens**
+
+![Trace list with duration and tokens](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/31-traces-list.png)
+
+
+**Figure: Spans of one invoke_agent trace**
+
+![Spans of one invoke_agent trace](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/32-trace-detail.png)
+
+
+What to expect: the model calls (the rows with tokens) appear as separate traces from `invoke_agent`, and the storage and AKS calls are not inside that tree. The likely reason is that the code runs its work in a thread pool, which does not carry the trace context. All outbound calls are still recorded, and can be queried:
+
+```text
+$ az monitor log-analytics query -w <workspace-id> --analytics-query "AppDependencies | where TimeGenerated > ago(1h) | summarize calls=count() by AppRoleName, DependencyType, Target, ResultCode | order by AppRoleName asc, Target asc" -o table
+AppRoleName    DependencyType    ResultCode    TableName      Target                                      Calls
+-------------  ----------------  ------------  -------------  ------------------------------------------  -------
+files-agent    HTTP              200           PrimaryResult  100.64.100.2                                1
+files-agent    HTTP              200           PrimaryResult  100.64.100.2:None                           3
+files-agent    HTTP              0             PrimaryResult  169.254.169.254                             1
+files-agent    InProc            0             PrimaryResult  ContainerClient.download_blob               1
+files-agent    InProc            0             PrimaryResult  ContainerClient.list_blobs                  1
+files-agent    InProc            0             PrimaryResult  ContainerClient.upload_blob                 1
+files-agent    InProc            0             PrimaryResult  ContainerOperations.list_blob_flat_segment  1
+files-agent    HTTP              200           PrimaryResult  foundryaksaj3so.services.ai.azure.com       5
+files-agent    HTTP              200           PrimaryResult  foundryaksaj3so.services.ai.azure.com:None  4
+files-agent    HTTP              201           PrimaryResult  foundryaksaj3so.services.ai.azure.com:None  2
+files-agent    HTTP              200           PrimaryResult  settings.sdk.monitor.azure.com              2
+files-agent    Azure blob        201           PrimaryResult  stagentaksaj3so.blob.core.windows.net:None  1
+files-agent    Azure blob        206           PrimaryResult  stagentaksaj3so.blob.core.windows.net:None  1
+files-agent    Azure blob        200           PrimaryResult  stagentaksaj3so.blob.core.windows.net:None  1
+net-probe      HTTP              200           PrimaryResult  100.64.100.2:None                           1
+net-probe      HTTP              0             PrimaryResult  169.254.169.254                             1
+net-probe      HTTP              200           PrimaryResult  172.16.7.200                                1
+net-probe      HTTP              200           PrimaryResult  foundryaksaj3so.services.ai.azure.com:None  1
+net-probe      HTTP              200           PrimaryResult  hello.lab.internal                          1
+net-probe      HTTP              200           PrimaryResult  settings.sdk.monitor.azure.com              2
+responsesapi   AI                0             PrimaryResult  unknown                                     10
+```
+
+`172.16.7.200` and `hello.lab.internal` are the calls to AKS; `stagentaksaj3so.blob.core.windows.net` is storage. `169.254.169.254` with result 0 is the managed identity probe. `100.64.100.2` is an internal platform address that was not identified.
+
+## 20. Verification
 
 Each block shows the command and its real output, captured on 2026-12-28. IDs, IP address and tokens are replaced by placeholders. Raw files: [`verification/`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/tree/main/verification).
 
@@ -953,7 +1144,7 @@ $ az aks command invoke -g rg-agent-aks-lab -n aks-agent-lab --command 'kubectl 
 172.16.0.100 - - [28/Dec/2026:15:17:25 +0000] "GET / HTTP/1.1" 200 627 "-" "Python-urllib/3.12" "-"
 ```
 
-## 17. Troubleshooting
+## 21. Troubleshooting
 
 ### Seen in this run
 
@@ -975,7 +1166,7 @@ $ az aks command invoke -g rg-agent-aks-lab -n aks-agent-lab --command 'kubectl 
 | `429 subnet_exhausted` | Agent subnet is too small for the number of sessions |
 | `403` when calling the agent | Your IP on the Foundry account; `Foundry User` role |
 
-## 18. Cost and cleanup
+## 22. Cost and cleanup
 
 Resources bill while they exist, mainly the AKS node and its disk, the load balancer, the two private endpoints and the registry. Storage and model usage are billed by consumption. Check current prices for the region.
 
@@ -995,7 +1186,7 @@ az group delete -n rg-agent-aks-lab
 
 Deleting the account first helps release the delegated subnet. The service association link can take some time to disappear.
 
-## 19. Limits and next steps
+## 23. Limits and next steps
 
 Not tested:
 
@@ -1011,10 +1202,10 @@ Before production:
 - Pin `azure-storage-blob` in `uv.lock`; remove `debugpy`
 - Restrict file names and sizes; the model can currently overwrite any file in the container
 - Separate users' files; all callers share one container
-- Remove the raw tool results from answers; add logging and tracing (none configured)
+- Remove the raw tool results from answers; group model and storage calls under one trace (use asyncio.to_thread)
 - Add conversation history if needed (each request is independent)
 
-## 20. Source code
+## 24. Source code
 
 Every file used. Lock files are not printed here: [`agent-storage/uv.lock`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/agent-storage/uv.lock), [`agent/uv.lock`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/agent/uv.lock).
 
@@ -1611,7 +1802,48 @@ spec:
 ````
 
 
-## 21. References
+### tracing.bicep
+
+Source: [`tracing.bicep`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/tracing.bicep)
+
+````bicep
+// Application Insights connected to the project, so agent traces show in the Foundry portal.
+param location string = resourceGroup().location
+param accountName string
+param projectName string = 'proj-aks'
+
+resource law 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
+  name: 'law-agent-lab'
+  location: location
+  properties: { sku: { name: 'PerGB2018' }, retentionInDays: 30 }
+}
+resource appi 'Microsoft.Insights/components@2020-02-02' = {
+  name: 'appi-agent-lab'
+  location: location
+  kind: 'web'
+  properties: { Application_Type: 'web', WorkspaceResourceId: law.id }
+}
+#disable-next-line BCP081
+resource account 'Microsoft.CognitiveServices/accounts@2025-04-01-preview' existing = { name: accountName }
+#disable-next-line BCP081
+resource project 'Microsoft.CognitiveServices/accounts/projects@2025-04-01-preview' existing = { parent: account, name: projectName }
+#disable-next-line BCP081
+resource conn 'Microsoft.CognitiveServices/accounts/projects/connections@2025-04-01-preview' = {
+  parent: project
+  name: 'appinsights'
+  properties: {
+    category: 'AppInsights'
+    target: appi.id
+    authType: 'ApiKey'
+    credentials: { key: appi.properties.ConnectionString }
+    isSharedToAll: true
+    metadata: { ApiType: 'Azure', ResourceId: appi.id }
+  }
+}
+````
+
+
+## 25. References
 
 | Microsoft Learn page | Last updated | Used for |
 |---|---|---|
