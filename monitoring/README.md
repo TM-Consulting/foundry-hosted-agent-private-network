@@ -27,6 +27,8 @@ Logs appear a few minutes after they are written. Scroll down in the dashboard f
 
 ## Set it up
 
+For the lab built in the portal, see [step 18 of the portal guide](../docs/portal-setup.md#18-logs-and-dashboard).
+
 | File | Content |
 |---|---|
 | `container-logs-config.yaml` | Includes every namespace; by default `kube-system` is excluded |

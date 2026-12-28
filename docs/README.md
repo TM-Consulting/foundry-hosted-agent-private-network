@@ -1,6 +1,6 @@
 # Pods on the cluster, and how to test
 
-See also [architecture](architecture.md).
+See also [architecture](architecture.md) and [building it in the portal](portal-setup.md).
 
 Every pod seen on `aks-agent-lab` on 2026-12-28, why it is there, and a test you can repeat. Screenshots are from that day.
 

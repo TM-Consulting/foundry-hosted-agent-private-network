@@ -1,5 +1,7 @@
 # images
 
+`portal/` holds the screenshots of [the portal guide](../docs/portal-setup.md), from 2026-12-28 and 29.
+
 Portal screenshots from 2026-12-28. Grey boxes hide account details, IDs and addresses.
 
 | File | Shows |

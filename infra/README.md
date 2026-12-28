@@ -5,6 +5,10 @@
 | `base.bicep` | VNet and subnets, private DNS zones, registry, AKS (two pools), file storage with private endpoint, Log Analytics, Application Insights, roles for AKS and the operator |
 | `foundry.bicep` | Hosting and workload identities, snapshot storage with private endpoint, their roles, the Foundry account bound to AKS with subnet injection, project, private endpoint, model deployment, connections |
 
+The `omsagent` add-on in `base.bicep` sends pod logs to Log Analytics. The all-namespaces setting and the dashboard are in [monitoring/](../monitoring/); that add-on block was added after the what-if comparison and only compiled.
+
+To build the same lab by clicking instead, see [docs/portal-setup.md](../docs/portal-setup.md).
+
 Order matters: `base.bicep`, then `foundry.bicep`. Role assignments must exist before the account is created.
 
 | Parameter | Meaning |

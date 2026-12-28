@@ -25,6 +25,7 @@ Built and tested on 2026-12-28 in `swedencentral`.
 
 | Folder | Content |
 |---|---|
+| [docs/portal-setup.md](docs/portal-setup.md) | **Build it in the Azure portal, step by step with screenshots** |
 | [docs/](docs/) | **Every pod explained, and a step-by-step test** |
 | [infra/](infra/) | Bicep templates |
 | [agent/](agent/) | Agent source and Dockerfile |
