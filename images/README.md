@@ -19,3 +19,4 @@ Portal screenshots from 2026-12-28. Grey boxes hide account details, IDs and add
 | `12-pods-agent-namespace.png` | Project collector and agent pods |
 | `13-agent-pod-overview.png` | One agent pod |
 | `14-agent-pod-containers.png` | Its three containers |
+| `18-grafana-requests.png`, `19-grafana-all-logs.png` | Grafana log dashboard |

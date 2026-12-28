@@ -51,6 +51,8 @@ resource aks 'Microsoft.ContainerService/managedClusters@2025-10-01' = {
     aadProfile: { managed: true, enableAzureRBAC: true }
     oidcIssuerProfile: { enabled: true }
     securityProfile: { workloadIdentity: { enabled: true } }
+    // pod logs to Log Analytics (see monitoring/)
+    addonProfiles: { omsagent: { enabled: true, config: { logAnalyticsWorkspaceResourceID: law.id, useAADAuth: 'true' } } }
     networkProfile: { networkPlugin: 'azure', networkPluginMode: 'overlay', networkPolicy: 'azure', podCidr: '10.244.0.0/16', serviceCidr: '10.0.0.0/16', dnsServiceIP: '10.0.0.10' }
     agentPoolProfiles: [
       {

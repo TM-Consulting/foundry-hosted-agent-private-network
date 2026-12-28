@@ -29,6 +29,7 @@ Built and tested on 2026-12-28 in `swedencentral`.
 | [infra/](infra/) | Bicep templates |
 | [agent/](agent/) | Agent source and Dockerfile |
 | [scripts/](scripts/) | Deploy, test, monitor, verify |
+| [monitoring/](monitoring/) | Pod logs in Grafana |
 | [images/](images/) | Screenshots |
 | [verification/](verification/) | Sanitized command outputs |
 
@@ -572,6 +573,8 @@ resource aks 'Microsoft.ContainerService/managedClusters@2025-10-01' = {
     aadProfile: { managed: true, enableAzureRBAC: true }
     oidcIssuerProfile: { enabled: true }
     securityProfile: { workloadIdentity: { enabled: true } }
+    // pod logs to Log Analytics (see monitoring/)
+    addonProfiles: { omsagent: { enabled: true, config: { logAnalyticsWorkspaceResourceID: law.id, useAADAuth: 'true' } } }
     networkProfile: { networkPlugin: 'azure', networkPluginMode: 'overlay', networkPolicy: 'azure', podCidr: '10.244.0.0/16', serviceCidr: '10.0.0.0/16', dnsServiceIP: '10.0.0.10' }
     agentPoolProfiles: [
       {
@@ -975,6 +978,7 @@ The **Code asset** field in Foundry only names the container image; it looks the
 | AKS portal, Workloads, namespace `foundry-proj-...` | One `sbx-...` deployment per session |
 | Foundry playground, Log stream | Live log of the sandbox pod |
 | Foundry Traces tab | Each agent invocation |
+| Grafana dashboard `aks-agent-logs` | Stored logs of all pods, also after a pod is gone ([monitoring/](monitoring/)) |
 
 Example from 2026-12-28. The same request ID appears in the router and in the agent container:
 
@@ -987,7 +991,7 @@ Observed behaviour:
 
 - A request without a conversation starts a new session, so a new sandbox pod. The first request waits while the pod starts (the router logs `503` readiness probes during that time).
 - One sandbox node holds about 10 sessions. A full node returns `aks_insufficient_capacity`. Sending the same `agent_session_id` reuses a pod. See [docs/](docs/).
-- Idle sandboxes are scaled to `0/0`. Their `kubectl` logs are gone then. To keep logs, send them to Log Analytics (for example Container insights); this was not set up here.
+- Idle sandboxes are scaled to `0/0`. Their `kubectl` logs are gone then. Container insights keeps them in Log Analytics ([monitoring/](monitoring/)).
 
 ### scripts/monitor.sh
 

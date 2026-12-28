@@ -1,0 +1,240 @@
+{
+  "title": "AKS agent lab - logs",
+  "uid": "aks-agent-logs",
+  "schemaVersion": 39,
+  "tags": [
+    "aks",
+    "foundry"
+  ],
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "refresh": "30s",
+  "templating": {
+    "list": [
+      {
+        "name": "ds",
+        "label": "Data source",
+        "type": "datasource",
+        "query": "grafana-azure-monitor-datasource",
+        "current": {}
+      },
+      {
+        "name": "sub",
+        "label": "Subscription",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-azure-monitor-datasource",
+          "uid": "${ds}"
+        },
+        "query": {
+          "queryType": "Azure Subscriptions",
+          "refId": "A"
+        },
+        "refresh": 1,
+        "current": {}
+      },
+      {
+        "name": "namespace",
+        "label": "Namespace",
+        "type": "custom",
+        "multi": true,
+        "includeAll": true,
+        "query": "foundry-proj-aks-1091fc401e,foundry-system,kube-system,default",
+        "options": [
+          {
+            "text": "foundry-proj-aks-1091fc401e",
+            "value": "foundry-proj-aks-1091fc401e",
+            "selected": false
+          },
+          {
+            "text": "foundry-system",
+            "value": "foundry-system",
+            "selected": false
+          },
+          {
+            "text": "kube-system",
+            "value": "kube-system",
+            "selected": false
+          },
+          {
+            "text": "default",
+            "value": "default",
+            "selected": false
+          }
+        ],
+        "current": {
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        }
+      },
+      {
+        "name": "search",
+        "label": "Search text",
+        "type": "textbox",
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Log lines per namespace",
+      "type": "timeseries",
+      "datasource": {
+        "type": "grafana-azure-monitor-datasource",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-azure-monitor-datasource",
+            "uid": "${ds}"
+          },
+          "queryType": "Azure Log Analytics",
+          "subscription": "${sub}",
+          "azureLogAnalytics": {
+            "query": "ContainerLogV2 | where $__timeFilter(TimeGenerated) | where PodNamespace in (${namespace:singlequote}) | where '${search}' == '' or tostring(LogMessage) contains '${search}' | summarize lines=count() by bin(TimeGenerated, $__interval), PodNamespace | order by TimeGenerated asc",
+            "resources": [
+              "/subscriptions/${sub}/resourceGroups/rg-agent-aks-lab/providers/Microsoft.OperationalInsights/workspaces/law-agent-lab"
+            ],
+            "resultFormat": "time_series",
+            "dashboardTime": false
+          }
+        }
+      ],
+      "options": {}
+    },
+    {
+      "id": 2,
+      "title": "Agent requests through foundry-router",
+      "type": "table",
+      "datasource": {
+        "type": "grafana-azure-monitor-datasource",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 7,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-azure-monitor-datasource",
+            "uid": "${ds}"
+          },
+          "queryType": "Azure Log Analytics",
+          "subscription": "${sub}",
+          "azureLogAnalytics": {
+            "query": "ContainerLogV2 | where $__timeFilter(TimeGenerated) | where PodNamespace == 'foundry-system' and PodName startswith 'foundry-router' | extend m=parse_json(tostring(LogMessage)) | where tostring(m.method)=='POST' and tostring(m.path)=='/responses' | project TimeGenerated, status=toint(m.response_code), ms=toint(m.duration_ms), request_id=tostring(m.request_id), sandbox=substring(tostring(m.sandbox_id),0,16) | order by TimeGenerated desc",
+            "resources": [
+              "/subscriptions/${sub}/resourceGroups/rg-agent-aks-lab/providers/Microsoft.OperationalInsights/workspaces/law-agent-lab"
+            ],
+            "resultFormat": "table",
+            "dashboardTime": false
+          }
+        }
+      ],
+      "options": {}
+    },
+    {
+      "id": 3,
+      "title": "Agent container logs",
+      "type": "logs",
+      "datasource": {
+        "type": "grafana-azure-monitor-datasource",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 15,
+        "w": 24,
+        "h": 10
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-azure-monitor-datasource",
+            "uid": "${ds}"
+          },
+          "queryType": "Azure Log Analytics",
+          "subscription": "${sub}",
+          "azureLogAnalytics": {
+            "query": "ContainerLogV2 | where $__timeFilter(TimeGenerated) | where PodNamespace startswith 'foundry-proj' and ContainerName == 'agent' | where '${search}' == '' or tostring(LogMessage) contains '${search}' | project TimeGenerated, Message=strcat(substring(PodName,0,16), '  ', tostring(LogMessage)) | order by TimeGenerated desc | take 500",
+            "resources": [
+              "/subscriptions/${sub}/resourceGroups/rg-agent-aks-lab/providers/Microsoft.OperationalInsights/workspaces/law-agent-lab"
+            ],
+            "resultFormat": "logs",
+            "dashboardTime": false
+          }
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "sortOrder": "Descending",
+        "enableLogDetails": true
+      }
+    },
+    {
+      "id": 4,
+      "title": "All pod logs (filtered by namespace and search)",
+      "type": "logs",
+      "datasource": {
+        "type": "grafana-azure-monitor-datasource",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 25,
+        "w": 24,
+        "h": 14
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-azure-monitor-datasource",
+            "uid": "${ds}"
+          },
+          "queryType": "Azure Log Analytics",
+          "subscription": "${sub}",
+          "azureLogAnalytics": {
+            "query": "ContainerLogV2 | where $__timeFilter(TimeGenerated) | where PodNamespace in (${namespace:singlequote}) | where '${search}' == '' or tostring(LogMessage) contains '${search}' | project TimeGenerated, Message=strcat(PodNamespace, '/', substring(PodName,0,40), ' [', ContainerName, ']  ', tostring(LogMessage)) | order by TimeGenerated desc | take 500",
+            "resources": [
+              "/subscriptions/${sub}/resourceGroups/rg-agent-aks-lab/providers/Microsoft.OperationalInsights/workspaces/law-agent-lab"
+            ],
+            "resultFormat": "logs",
+            "dashboardTime": false
+          }
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "sortOrder": "Descending",
+        "enableLogDetails": true
+      }
+    }
+  ]
+}

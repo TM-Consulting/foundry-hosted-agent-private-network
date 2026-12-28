@@ -30,7 +30,7 @@ The running container does not pull its own image: the node's kubelet does, with
 
 ![Telemetry flow](../images/17-telemetry-flow.png)
 
-Foundry also records invocation traces on its side. You could add your own exporters (Prometheus, Datadog, New Relic are named by Microsoft); not done here.
+Pod logs (stdout and stderr) are stored in Log Analytics and shown in [Grafana](../monitoring/README.md). Foundry also records invocation traces on its side. You could add your own exporters (Prometheus, Datadog, New Relic are named by Microsoft); not done here.
 
 ## Identities
 
