@@ -62,29 +62,11 @@ The caller sees no difference: the request goes to the Foundry endpoint and the 
 
 ## 3. Architecture and request flow
 
-```
-you / playground
-   | HTTPS
-   v
-Foundry resource (foundryk8s...)          manages agents, checks the caller
-   | HTTPS 443 through the delegated subnet (agent-subnet2)
-   v
-VNet vnet-agent-aks
-   +-- AKS aks-agent-lab
-   |     system pool     cluster system pods
-   |     sandbox pool    foundry-system: router (172.16.7.201), controller, proxies
-   |                     foundry-proj-...: one sandbox pod per agent session
-   |                                       containers: foundry-sandbox-agent,
-   |                                       foundry-sandbox-ingress, agent (your image)
-   +-- pe-subnet   private endpoints: Foundry, file storage, session snapshot storage
-```
+**Figure: Architecture and request flow with the lab resources**
 
-1. The caller sends a request to the Foundry project endpoint.
-2. Foundry authenticates it and calls `foundry-router`, an internal load balancer in the cluster.
-3. The controller creates a sandbox pod for the session if none exists.
-4. The router forwards `POST /responses` to the `agent` container.
-5. The agent calls the model through the Foundry project endpoint, and storage with its own identity.
-6. The answer returns the same way.
+![Architecture and request flow with the lab resources](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/15-architecture.png)
+
+Image flow, telemetry, identities and storage are explained in [docs/architecture.md](docs/architecture.md).
 
 ## 4. Azure resources
 

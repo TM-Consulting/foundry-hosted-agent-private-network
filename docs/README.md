@@ -1,5 +1,7 @@
 # Pods on the cluster, and how to test
 
+See also [architecture](architecture.md).
+
 Every pod seen on `aks-agent-lab` on 2026-12-28, why it is there, and a test you can repeat. Screenshots are from that day.
 
 1. [The four groups](#1-the-four-groups)
@@ -168,7 +170,7 @@ It did happen: after many requests without a session ID, one failed with
 aks_insufficient_capacity: The AKS sandbox node pool does not have enough capacity to schedule the sandbox.
 ```
 
-Ways out: send `agent_session_id` to reuse pods; wait for idle pods to be suspended; add sandbox nodes or enable the cluster autoscaler (costs more; not tried here).
+Ways out: send `agent_session_id` to reuse pods; run `scripts/stop-sessions.sh` (stops pods, keeps the sessions); wait for idle pods to be suspended; add sandbox nodes or enable the cluster autoscaler (costs more; not tried here).
 
 ## 8. Troubleshooting
 
