@@ -15,4 +15,4 @@ hello.txt           27
 notes.txt           11
 playground-aks.txt  24
 playground.txt      35
-verification.txt    16
+verification.txt    23

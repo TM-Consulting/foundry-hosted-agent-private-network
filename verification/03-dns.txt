@@ -16,3 +16,6 @@ Record           Ip
 foundryk8saj3so  172.16.1.10
 
 $ az network private-dns record-set a list -g rg-agent-aks-lab -z privatelink.services.ai.azure.com --query '[].{record:name,ip:aRecords[0].ipv4Address}' -o table
+Record           Ip
+---------------  -----------
+foundryk8saj3so  172.16.1.11

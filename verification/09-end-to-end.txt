@@ -5,13 +5,6 @@ Created `verification.txt` containing: `verification run on AKS`
 tool results: [{"write_file": {"written": "verification.txt", "bytes": 23}}]
 
 > Read verification.txt and quote it
-> verification run on AKS
-
-tool results: [{"read_file": {"name": "verification.txt", "content": "verification run on AKS"}}]
+{'error': {'code': 'aks_insufficient_capacity', 'message': 'The AKS sandbox node pool does not have enough capacity to schedule the sandbox. Free idle sessions, enable cluster autoscaling, or increase the sandbox node pool size, then try again. [Request ID: cac549a15db08d38e3ed42d4105d43da]', 'type': 'invalid_request_error', 'details': [], 'additionalInfo': {'request_id': 'cac549a15db08d38e3ed42d4105d43da', 'rate_limit_source': 'unknown'}}}
 
 > List the files and tell me the storage IP
-Files: `after-lockdown.txt`, `aks-proof.txt`, `from-aks.txt`, `hello.txt`, `notes.txt`, `playground-aks.txt`, `playground.txt`, `verification.txt`
-
-Storage IP: `172.16.1.7`
-
-tool results: [{"list_files": {"files": ["after-lockdown.txt", "aks-proof.txt", "from-aks.txt", "hello.txt", "notes.txt", "playground-aks.txt", "playground.txt", "verification.txt"], "storage_ip": "172.16.1.7"}}]

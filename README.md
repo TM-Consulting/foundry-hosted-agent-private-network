@@ -110,9 +110,9 @@ VNet vnet-agent-aks
 | `pe-subnet` | 172.16.1.0/24 | Private endpoints |
 | `aks-subnet` | 172.16.4.0/22 | AKS nodes and internal load balancer |
 
-**Figure: Subnets. agent-subnet (172.16.0.0/24) is left over from the first setup and can be deleted once Azure releases it**
+**Figure: Subnets: only agent-subnet2 is delegated**
 
-![Subnets. agent-subnet (172.16.0.0/24) is left over from the first setup and can be deleted once Azure releases it](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/04-subnets.png)
+![Subnets: only agent-subnet2 is delegated](https://raw.githubusercontent.com/TM-Consulting/foundry-hosted-agent-private-network/main/images/04-subnets.png)
 
 AKS uses Azure CNI Overlay: pods `10.244.0.0/16`, services `10.0.0.0/16`, DNS service `10.0.0.10`.
 
@@ -153,7 +153,6 @@ Output ([`verification/02-network.txt`](https://github.com/TM-Consulting/foundry
 $ az network vnet subnet list -g rg-agent-aks-lab --vnet-name vnet-agent-aks --query '[].{name:name,prefix:addressPrefix,delegation:delegations[0].serviceName,nsg:networkSecurityGroup.id}' -o table
 Name           Prefix         Delegation
 -------------  -------------  --------------------------
-agent-subnet   172.16.0.0/24  Microsoft.App/environments
 pe-subnet      172.16.1.0/24
 aks-subnet     172.16.4.0/22
 agent-subnet2  172.16.2.0/24  Microsoft.App/environments
@@ -225,45 +224,50 @@ Output ([`verification/05-cluster.txt`](https://github.com/TM-Consulting/foundry
 ```text
 $ az aks command invoke -g rg-agent-aks-lab -n aks-agent-lab --query logs -o tsv --command "kubectl get nodes -L agents.ai.azure.com/sandbox-node"
 NAME                              STATUS   ROLES    AGE   VERSION   SANDBOX-NODE
-aks-sandbox-37453140-vmss000000   Ready    <none>   86m   v1.36.6   true
-aks-system-25624058-vmss000000    Ready    <none>   91m   v1.36.6   
+aks-sandbox-37453140-vmss000000   Ready    <none>   94m   v1.36.6   true
+aks-system-25624058-vmss000000    Ready    <none>   99m   v1.36.6   
 
 
 $ az aks command invoke -g rg-agent-aks-lab -n aks-agent-lab --query logs -o tsv --command "kubectl get pods,svc -n foundry-system"
 NAME                                                READY   STATUS    RESTARTS   AGE
-pod/foundry-activity-service-57d484b7db-v5psr       1/1     Running   0          54m
-pod/foundry-certificate-manager-56d6d89645-776dv    1/1     Running   0          54m
-pod/foundry-certificate-manager-56d6d89645-8q99w    1/1     Running   0          54m
-pod/foundry-controller-5b88bbfcb7-5nkkx             1/1     Running   0          54m
-pod/foundry-controller-5b88bbfcb7-jmw4l             1/1     Running   0          54m
-pod/foundry-egress-proxy-5bvfg                      1/1     Running   0          54m
-pod/foundry-identity-proxy-5689f9d65b-qfm2w         1/1     Running   0          54m
-pod/foundry-identity-proxy-5689f9d65b-xpvl5         1/1     Running   0          54m
-pod/foundry-node-agent-rrwh5                        2/2     Running   0          54m
-pod/foundry-router-6b99df55d9-4wdfc                 1/1     Running   0          54m
-pod/foundry-router-6b99df55d9-5tn96                 1/1     Running   0          54m
-pod/foundry-router-6b99df55d9-98djr                 1/1     Running   0          54m
-pod/foundry-system-log-collector-vrhlf              1/1     Running   0          2m45s
-pod/foundry-telemetry-controller-7b4486b9f9-kgjrh   1/1     Running   0          54m
-pod/foundry-telemetry-controller-7b4486b9f9-pcpsd   1/1     Running   0          54m
-pod/foundry-user-telemetry-6xmcc                    1/1     Running   0          2m45s
+pod/foundry-activity-service-57d484b7db-v5psr       1/1     Running   0          61m
+pod/foundry-certificate-manager-56d6d89645-776dv    1/1     Running   0          61m
+pod/foundry-certificate-manager-56d6d89645-8q99w    1/1     Running   0          61m
+pod/foundry-controller-5b88bbfcb7-5nkkx             1/1     Running   0          61m
+pod/foundry-controller-5b88bbfcb7-jmw4l             1/1     Running   0          61m
+pod/foundry-egress-proxy-5bvfg                      1/1     Running   0          61m
+pod/foundry-identity-proxy-5689f9d65b-qfm2w         1/1     Running   0          61m
+pod/foundry-identity-proxy-5689f9d65b-xpvl5         1/1     Running   0          61m
+pod/foundry-node-agent-rrwh5                        2/2     Running   0          61m
+pod/foundry-router-6b99df55d9-4wdfc                 1/1     Running   0          61m
+pod/foundry-router-6b99df55d9-5tn96                 1/1     Running   0          61m
+pod/foundry-router-6b99df55d9-98djr                 1/1     Running   0          61m
+pod/foundry-telemetry-controller-7b4486b9f9-kgjrh   1/1     Running   0          61m
+pod/foundry-telemetry-controller-7b4486b9f9-pcpsd   1/1     Running   0          61m
+pod/foundry-user-telemetry-jxdkl                    0/1     Running   0          3s
 
 NAME                                          TYPE           CLUSTER-IP    EXTERNAL-IP    PORT(S)                                   AGE
-service/foundry-activity-service              ClusterIP      10.0.42.83    <none>         8443/TCP                                  54m
-service/foundry-certificate-manager           ClusterIP      10.0.202.94   <none>         443/TCP                                   54m
-service/foundry-controller                    ClusterIP      10.0.158.54   <none>         8443/TCP                                  54m
-service/foundry-egress-proxy                  ClusterIP      10.0.121.38   <none>         23203/TCP,23201/TCP,23200/TCP,23202/TCP   54m
-service/foundry-identity-proxy                ClusterIP      10.0.158.43   <none>         8443/TCP                                  54m
-service/foundry-p-267f6b9d26ced59a23ee-otlp   ClusterIP      10.0.89.149   <none>         4317/TCP,4318/TCP                         24m
-service/foundry-router                        LoadBalancer   10.0.222.66   172.16.7.201   443:32385/TCP                             54m
-service/foundry-user-telemetry-egress-otlp    ClusterIP      10.0.152.67   <none>         4318/TCP                                  54m
+service/foundry-activity-service              ClusterIP      10.0.42.83    <none>         8443/TCP                                  61m
+service/foundry-certificate-manager           ClusterIP      10.0.202.94   <none>         443/TCP                                   61m
+service/foundry-controller                    ClusterIP      10.0.158.54   <none>         8443/TCP                                  61m
+service/foundry-egress-proxy                  ClusterIP      10.0.121.38   <none>         23203/TCP,23201/TCP,23200/TCP,23202/TCP   61m
+service/foundry-identity-proxy                ClusterIP      10.0.158.43   <none>         8443/TCP                                  61m
+service/foundry-p-267f6b9d26ced59a23ee-otlp   ClusterIP      10.0.89.149   <none>         4317/TCP,4318/TCP                         31m
+service/foundry-router                        LoadBalancer   10.0.222.66   172.16.7.201   443:32385/TCP                             61m
+service/foundry-user-telemetry-egress-otlp    ClusterIP      10.0.152.67   <none>         4318/TCP                                  61m
 
 
 $ az aks command invoke -g rg-agent-aks-lab -n aks-agent-lab --query logs -o tsv --command "kubectl get pods -A -o custom-columns=NAMESPACE:.metadata.namespace,POD:.metadata.name,NODE:.spec.nodeName,RUNTIME:.spec.runtimeClassName | grep -E 'NAMESPACE|foundry-proj'"
 NAMESPACE                     POD                                                               NODE                              RUNTIME
 foundry-proj-aks-1091fc401e   foundry-project-c5c8b97635015e166d254990-7dd56180dcdc-5c45wgsx5   aks-sandbox-37453140-vmss000000   <none>
+foundry-proj-aks-1091fc401e   sbx-0537f6b1d6f04e42a2f3b3054d-d84c551ff660bfded19a3e4bf63wl95r   aks-sandbox-37453140-vmss000000   kata-vm-isolation
 foundry-proj-aks-1091fc401e   sbx-229709b22071474894ea728bc9-e71e412e2ffbafecd1fcf965d28zp8sm   aks-sandbox-37453140-vmss000000   kata-vm-isolation
+foundry-proj-aks-1091fc401e   sbx-4bc73b6c4cd3485781bcecd335-f1d4aa04277264aa086795c96059ddvb   aks-sandbox-37453140-vmss000000   kata-vm-isolation
 foundry-proj-aks-1091fc401e   sbx-6e033fccc3ac47d7b042e9a2aa-263a7244f73da7aac074aa181455v5qv   aks-sandbox-37453140-vmss000000   kata-vm-isolation
+foundry-proj-aks-1091fc401e   sbx-815aac37159e48a2b3c8d6694f-e1521535e06ebd31d787ec659d32xnbm   aks-sandbox-37453140-vmss000000   kata-vm-isolation
+foundry-proj-aks-1091fc401e   sbx-9d3ca6a98edc42b9af0909246d-ddb21d3368101c2f58ce2811851c69x2   aks-sandbox-37453140-vmss000000   kata-vm-isolation
+foundry-proj-aks-1091fc401e   sbx-b00bd6e9f1bc4a7b919f45aa59-9a7048e600f0f55a16a6fd9723aqdtbt   aks-sandbox-37453140-vmss000000   kata-vm-isolation
+foundry-proj-aks-1091fc401e   sbx-b6b864e61b0d45c6b94b701d58-2538261a61867451fb7b5aadba3wgmsg   aks-sandbox-37453140-vmss000000   kata-vm-isolation
 foundry-proj-aks-1091fc401e   sbx-fe9dfa8331644c1294d057df22-e184c4f0f7e81baeccd17e7edebpz4t7   aks-sandbox-37453140-vmss000000   kata-vm-isolation
 ```
 
@@ -940,16 +944,9 @@ Created `verification.txt` containing: `verification run on AKS`
 tool results: [{"write_file": {"written": "verification.txt", "bytes": 23}}]
 
 > Read verification.txt and quote it
-> verification run on AKS
-
-tool results: [{"read_file": {"name": "verification.txt", "content": "verification run on AKS"}}]
+{'error': {'code': 'aks_insufficient_capacity', 'message': 'The AKS sandbox node pool does not have enough capacity to schedule the sandbox. Free idle sessions, enable cluster autoscaling, or increase the sandbox node pool size, then try again. [Request ID: cac549a15db08d38e3ed42d4105d43da]', 'type': 'invalid_request_error', 'details': [], 'additionalInfo': {'request_id': 'cac549a15db08d38e3ed42d4105d43da', 'rate_limit_source': 'unknown'}}}
 
 > List the files and tell me the storage IP
-Files: `after-lockdown.txt`, `aks-proof.txt`, `from-aks.txt`, `hello.txt`, `notes.txt`, `playground-aks.txt`, `playground.txt`, `verification.txt`
-
-Storage IP: `172.16.1.7`
-
-tool results: [{"list_files": {"files": ["after-lockdown.txt", "aks-proof.txt", "from-aks.txt", "hello.txt", "notes.txt", "playground-aks.txt", "playground.txt", "verification.txt"], "storage_ip": "172.16.1.7"}}]
 ```
 
 Output ([`verification/07-storage.txt`](https://github.com/TM-Consulting/foundry-hosted-agent-private-network/blob/main/verification/07-storage.txt)):
@@ -971,7 +968,7 @@ hello.txt           27
 notes.txt           11
 playground-aks.txt  24
 playground.txt      35
-verification.txt    16
+verification.txt    23
 ```
 
 **Figure: Playground: write and list, with the log stream of the AKS pod on the right**
@@ -1059,7 +1056,7 @@ The agent log shows a few `Connection refused` warnings from the trace exporter.
 | Enabling network policy failed with `InsufficientVCPUQuota` (20 vCPU) | Removed the sandbox pool, applied the policy, created the pool again |
 | Capability host request returned a conflict | None needed: Foundry had already created it |
 | Deleting the old account failed while its project existed | Waited for the project deletion to finish |
-| Old delegated subnet `InUseSubnetCannotBeDeleted` | Azure releases it some time after the account is purged |
+| Old delegated subnet `InUseSubnetCannotBeDeleted` | Waited; Azure released it about 20 minutes after the purge was requested |
 
 ## 15. Limits, not tested, cost and cleanup
 
