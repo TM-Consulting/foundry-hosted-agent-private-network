@@ -1,0 +1,13 @@
+
+$ az network vnet subnet list -g rg-agent-aks-lab --vnet-name vnet-agent-aks --query '[].{name:name,prefix:addressPrefix,delegation:delegations[0].serviceName,nsg:networkSecurityGroup.id,routeTable:routeTable.id}' -o table
+Name          Prefix         Delegation
+------------  -------------  --------------------------
+agent-subnet  172.16.0.0/24  Microsoft.App/environments
+pe-subnet     172.16.1.0/24
+aks-subnet    172.16.4.0/22
+
+$ az network private-endpoint list -g rg-agent-aks-lab --query '[].{name:name,group:privateLinkServiceConnections[0].groupIds[0],status:privateLinkServiceConnections[0].privateLinkServiceConnectionState.status}' -o table
+Name                Group    Status
+------------------  -------  --------
+pe-foundryaksaj3so  account  Approved
+pe-stagentaksaj3so  blob     Approved

@@ -1,0 +1,24 @@
+
+$ az resource list -g rg-agent-aks-lab --query '[].{name:name,resourceType:type}' -o table
+Name                                                         ResourceType
+-----------------------------------------------------------  -----------------------------------------------------
+privatelink.cognitiveservices.azure.com                      Microsoft.Network/privateDnsZones
+acragentaksaj3so                                             Microsoft.ContainerRegistry/registries
+privatelink.openai.azure.com                                 Microsoft.Network/privateDnsZones
+privatelink.services.ai.azure.com                            Microsoft.Network/privateDnsZones
+lab.internal                                                 Microsoft.Network/privateDnsZones
+vnet-agent-aks                                               Microsoft.Network/virtualNetworks
+foundryaksaj3so                                              Microsoft.CognitiveServices/accounts
+aks-agent-lab                                                Microsoft.ContainerService/managedClusters
+privatelink.cognitiveservices.azure.com/link                 Microsoft.Network/privateDnsZones/virtualNetworkLinks
+privatelink.services.ai.azure.com/link                       Microsoft.Network/privateDnsZones/virtualNetworkLinks
+lab.internal/link                                            Microsoft.Network/privateDnsZones/virtualNetworkLinks
+privatelink.openai.azure.com/link                            Microsoft.Network/privateDnsZones/virtualNetworkLinks
+foundryaksaj3so/proj-aks                                     Microsoft.CognitiveServices/accounts/projects
+pe-foundryaksaj3so                                           Microsoft.Network/privateEndpoints
+pe-foundryaksaj3so.nic.ba5694f1-9d2b-46a3-9513-63cf20471f0f  Microsoft.Network/networkInterfaces
+stagentaksaj3so                                              Microsoft.Storage/storageAccounts
+privatelink.blob.core.windows.net                            Microsoft.Network/privateDnsZones
+pe-stagentaksaj3so                                           Microsoft.Network/privateEndpoints
+privatelink.blob.core.windows.net/link                       Microsoft.Network/privateDnsZones/virtualNetworkLinks
+pe-stagentaksaj3so.nic.697ac610-9244-4217-af78-362847f765da  Microsoft.Network/networkInterfaces

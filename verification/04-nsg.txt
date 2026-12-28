@@ -1,0 +1,15 @@
+
+$ az network nsg list -g MC_rg-agent-aks-lab_aks-agent-lab_swedencentral --query '[].{name:name,customRules:length(securityRules)}' -o table
+Name                        CustomRules
+--------------------------  -------------
+aks-agentpool-27898768-nsg  0
+
+$ az network nsg show -g MC_rg-agent-aks-lab_aks-agent-lab_swedencentral -n aks-agentpool-27898768-nsg --query 'defaultSecurityRules[].{priority:priority,direction:direction,name:name,access:access,source:sourceAddressPrefix,destination:destinationAddressPrefix}' -o table
+Priority    Direction    Name                           Access    Source             Destination
+----------  -----------  -----------------------------  --------  -----------------  --------------
+65000       Inbound      AllowVnetInBound               Allow     VirtualNetwork     VirtualNetwork
+65001       Inbound      AllowAzureLoadBalancerInBound  Allow     AzureLoadBalancer  *
+65500       Inbound      DenyAllInBound                 Deny      *                  *
+65000       Outbound     AllowVnetOutBound              Allow     VirtualNetwork     VirtualNetwork
+65001       Outbound     AllowInternetOutBound          Allow     *                  Internet
+65500       Outbound     DenyAllOutBound                Deny      *                  *

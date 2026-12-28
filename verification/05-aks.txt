@@ -1,0 +1,67 @@
+
+$ az aks show -g rg-agent-aks-lab -n aks-agent-lab --query '{version:currentKubernetesVersion,network:networkProfile.{plugin:networkPlugin,mode:networkPluginMode,podCidr:podCidr,serviceCidr:serviceCidr,dnsServiceIP:dnsServiceIp,outbound:outboundType,loadBalancer:loadBalancerSku},nodePool:agentPoolProfiles[0].{name:name,count:count,vmSize:vmSize,os:osSku,mode:mode},identity:identity.type}' -o json
+{
+  "identity": "SystemAssigned",
+  "network": {
+    "dnsServiceIP": "10.0.0.10",
+    "loadBalancer": "standard",
+    "mode": "overlay",
+    "outbound": "loadBalancer",
+    "plugin": "azure",
+    "podCidr": "10.244.0.0/16",
+    "serviceCidr": "10.0.0.0/16"
+  },
+  "nodePool": {
+    "count": 1,
+    "mode": "System",
+    "name": "sys",
+    "os": "Ubuntu",
+    "vmSize": "Standard_B2s_v2"
+  },
+  "version": "1.36.6"
+}
+
+$ az aks command invoke -g rg-agent-aks-lab -n aks-agent-lab --command 'kubectl get nodes -o wide; kubectl get deploy,pods,svc -o wide; kubectl describe svc hello-internal' --query logs -o tsv
+NAME                          STATUS   ROLES    AGE   VERSION   INTERNAL-IP   EXTERNAL-IP   OS-IMAGE             KERNEL-VERSION             CONTAINER-RUNTIME
+aks-sys-29264956-vmss000000   Ready    <none>   64m   v1.36.6   172.16.4.4    <none>        Ubuntu 24.04.5 LTS   6.8.0-1077-azure (amd64)   containerd://2.3.7-6
+NAME                    READY   UP-TO-DATE   AVAILABLE   AGE   CONTAINERS   IMAGES                                          SELECTOR
+deployment.apps/hello   1/1     1            1           32m   nginx        mcr.microsoft.com/azuredocs/aks-helloworld:v1   app=hello
+
+NAME                         READY   STATUS    RESTARTS   AGE   IP             NODE                          NOMINATED NODE   READINESS GATES
+pod/hello-654ccf454f-5vqtd   1/1     Running   0          27m   10.244.0.177   aks-sys-29264956-vmss000000   <none>           <none>
+
+NAME                     TYPE           CLUSTER-IP   EXTERNAL-IP    PORT(S)        AGE   SELECTOR
+service/hello-internal   LoadBalancer   10.0.13.41   172.16.7.200   80:31746/TCP   32m   app=hello
+service/kubernetes       ClusterIP      10.0.0.1     <none>         443/TCP        65m   <none>
+Name:                     hello-internal
+Namespace:                default
+Labels:                   <none>
+Annotations:              service.beta.kubernetes.io/azure-load-balancer-internal: true
+                          service.beta.kubernetes.io/azure-load-balancer-ipv4: 172.16.7.200
+Selector:                 app=hello
+Type:                     LoadBalancer
+IP Family Policy:         SingleStack
+IP Families:              IPv4
+IP:                       10.0.13.41
+IPs:                      10.0.13.41
+LoadBalancer Ingress:     172.16.7.200 (VIP)
+Port:                     <unset>  80/TCP
+TargetPort:               80/TCP
+NodePort:                 <unset>  31746/TCP
+Endpoints:                10.244.0.177:80
+Session Affinity:         None
+External Traffic Policy:  Local
+Internal Traffic Policy:  Cluster
+HealthCheck NodePort:     32614
+Events:
+  Type    Reason                Age   From                Message
+  ----    ------                ----  ----                -------
+  Normal  EnsuringLoadBalancer  32m   service-controller  Ensuring load balancer
+  Normal  EnsuredLoadBalancer   32m   service-controller  Ensured load balancer
+
+
+$ az network lb list -g MC_rg-agent-aks-lab_aks-agent-lab_swedencentral --query '[].{name:name,privateIP:frontendIPConfigurations[0].privateIPAddress}' -o table
+Name                 PrivateIP
+-------------------  ------------
+kubernetes
+kubernetes-internal  172.16.7.200

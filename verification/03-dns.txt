@@ -1,0 +1,50 @@
+
+$ az network private-dns record-set a list -g rg-agent-aks-lab -z lab.internal --query '[].{record:name,ip:aRecords[0].ipv4Address,ttl:ttl}' -o table
+Record    Ip            Ttl
+--------  ------------  -----
+hello     172.16.7.200  60
+
+$ az network private-dns link vnet list -g rg-agent-aks-lab -z lab.internal --query '[].{link:name,state:virtualNetworkLinkState,autoRegistration:registrationEnabled}' -o table
+Link    State      AutoRegistration
+------  ---------  ------------------
+link    Completed  False
+
+$ az network private-dns record-set a list -g rg-agent-aks-lab -z privatelink.blob.core.windows.net --query '[].{record:name,ip:aRecords[0].ipv4Address,ttl:ttl}' -o table
+Record           Ip          Ttl
+---------------  ----------  -----
+stagentaksaj3so  172.16.1.7  10
+
+$ az network private-dns link vnet list -g rg-agent-aks-lab -z privatelink.blob.core.windows.net --query '[].{link:name,state:virtualNetworkLinkState,autoRegistration:registrationEnabled}' -o table
+Link    State      AutoRegistration
+------  ---------  ------------------
+link    Completed  False
+
+$ az network private-dns record-set a list -g rg-agent-aks-lab -z privatelink.cognitiveservices.azure.com --query '[].{record:name,ip:aRecords[0].ipv4Address,ttl:ttl}' -o table
+Record           Ip          Ttl
+---------------  ----------  -----
+foundryaksaj3so  172.16.1.4  10
+
+$ az network private-dns link vnet list -g rg-agent-aks-lab -z privatelink.cognitiveservices.azure.com --query '[].{link:name,state:virtualNetworkLinkState,autoRegistration:registrationEnabled}' -o table
+Link    State      AutoRegistration
+------  ---------  ------------------
+link    Completed  False
+
+$ az network private-dns record-set a list -g rg-agent-aks-lab -z privatelink.openai.azure.com --query '[].{record:name,ip:aRecords[0].ipv4Address,ttl:ttl}' -o table
+Record           Ip          Ttl
+---------------  ----------  -----
+foundryaksaj3so  172.16.1.5  10
+
+$ az network private-dns link vnet list -g rg-agent-aks-lab -z privatelink.openai.azure.com --query '[].{link:name,state:virtualNetworkLinkState,autoRegistration:registrationEnabled}' -o table
+Link    State      AutoRegistration
+------  ---------  ------------------
+link    Completed  False
+
+$ az network private-dns record-set a list -g rg-agent-aks-lab -z privatelink.services.ai.azure.com --query '[].{record:name,ip:aRecords[0].ipv4Address,ttl:ttl}' -o table
+Record           Ip          Ttl
+---------------  ----------  -----
+foundryaksaj3so  172.16.1.6  10
+
+$ az network private-dns link vnet list -g rg-agent-aks-lab -z privatelink.services.ai.azure.com --query '[].{link:name,state:virtualNetworkLinkState,autoRegistration:registrationEnabled}' -o table
+Link    State      AutoRegistration
+------  ---------  ------------------
+link    Completed  False
