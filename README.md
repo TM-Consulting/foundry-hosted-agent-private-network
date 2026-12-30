@@ -1,5 +1,7 @@
 # Microsoft Foundry hosted agent running on your own AKS, with subnet injection
 
+> **Manual setup in the Azure portal:** [step-by-step guide with screenshots](docs/portal-setup.md), from an empty resource group to a tested agent.
+
 A hosted agent that writes, reads and lists files in a private storage account. Foundry manages the agent; the agent's container runs **on your own AKS cluster**. Hosted agents on your own AKS is a **preview** feature.
 
 Built and tested on 2026-12-28 in `swedencentral`.
