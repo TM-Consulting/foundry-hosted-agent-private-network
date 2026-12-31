@@ -324,6 +324,7 @@ sandbox pool is added in step 7.
 | Kubernetes version | 1.36.6 (default) | Foundry needs 1.31 or later |
 | System node size | `Standard_D4ds_v5`, 1 node | Runs AKS system pods |
 | Availability zones | none | Not needed for a lab |
+| Node pool type | Virtual Machine Scale Sets | All nodes of a pool have the same size; the type used and tested here |
 | Network | Azure CNI Overlay | Required; pods do not consume subnet addresses |
 | Network policy | Azure | Required; Foundry's policies need an engine |
 | Own virtual network | `aks-subnet` | Puts nodes in the same network as the private endpoints |
@@ -361,6 +362,21 @@ The pool is placed in the cluster's subnet. The label is how Foundry finds sandb
 | `--workload-runtime KataVmIsolation` | Adds the `kata-vm-isolation` runtime class |
 | `--node-vm-size Standard_D8as_v5` | Supports nested virtualisation; 8 vCPU, 32 GiB |
 | `--labels agents.ai.azure.com/sandbox-node=true` | Foundry schedules its pods on nodes with this label |
+
+**What was created**
+
+| Setting | `agentpool` | `sandbox` |
+|---|---|---|
+| Created with | AKS portal wizard (step 6) | Cloud Shell command (this step) |
+| Pool type | Virtual Machine Scale Sets | Virtual Machine Scale Sets |
+| Mode | System | User |
+| VM size | `Standard_D4ds_v5` | `Standard_D8as_v5` |
+| OS | Ubuntu | Azure Linux |
+| Nodes | 1, manual | 1, manual |
+| Kata isolation | no | yes |
+| Runs | AKS system pods | Foundry components and agent sandboxes |
+
+If a form asks for **Virtual Machine node pool** or **Virtual Machine Scale Set**, pick the scale set.
 
 **Check:** the node pool list shows `agentpool` (System) and `sandbox` (User), both `Succeeded`.
 `kubectl get nodes -L agents.ai.azure.com/sandbox-node` shows `true` on the sandbox node only.
